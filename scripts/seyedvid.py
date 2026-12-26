@@ -30,6 +30,7 @@ import signal
 import subprocess
 import sys
 import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -229,21 +230,27 @@ def parse_timings(log_text: str) -> dict[str, float]:
     return timings
 
 
+def env_str(name: str, default: str) -> str:
+    """Read an env var, treating an empty value as unset (workflow inputs on push)."""
+    value = os.environ.get(name, "").strip()
+    return value or default
+
+
 def settings_from_env() -> dict:
-    decoder = os.environ.get("SEYED_DECODER", "tae").strip().lower()
+    decoder = env_str("SEYED_DECODER", "tae").lower()
     if decoder not in ("tae", "vae"):
         raise ValueError(f"SEYED_DECODER must be tae or vae, not {decoder!r}")
-    frames = int(os.environ.get("SEYED_FRAMES", "49"))
+    frames = int(env_str("SEYED_FRAMES", "49"))
     if frames < 5 or (frames - 1) % 4 != 0:
         raise ValueError(f"frames must be 4n+1 (33, 49, 65, 81), got {frames}")
     return {
-        "prompt": os.environ.get("SEYED_PROMPT", DEFAULT_PROMPT),
-        "seed": int(os.environ.get("SEYED_SEED", "42")),
+        "prompt": env_str("SEYED_PROMPT", DEFAULT_PROMPT),
+        "seed": int(env_str("SEYED_SEED", "42")),
         "frames": frames,
-        "steps": int(os.environ.get("SEYED_STEPS", "4")),
-        "width": int(os.environ.get("SEYED_WIDTH", "832")),
-        "height": int(os.environ.get("SEYED_HEIGHT", "480")),
-        "fps": int(os.environ.get("SEYED_FPS", "16")),
+        "steps": int(env_str("SEYED_STEPS", "4")),
+        "width": int(env_str("SEYED_WIDTH", "832")),
+        "height": int(env_str("SEYED_HEIGHT", "480")),
+        "fps": int(env_str("SEYED_FPS", "16")),
         "decoder": decoder,
     }
 
@@ -458,6 +465,28 @@ def cmd_generate(args) -> int:
 
 
 def cmd_bench(args) -> int:
+    """Run the bench and make any early crash visible in the job summary and artifact."""
+    try:
+        return _run_bench(args)
+    except SystemExit:
+        raise
+    except Exception:  # noqa: BLE001 - report every startup failure on the runner
+        text = traceback.format_exc()
+        print(text, file=sys.stderr)
+        OUT_DIR.mkdir(parents=True, exist_ok=True)
+        (OUT_DIR / "bench-error.txt").write_text(text, encoding="utf-8")
+        step_summary = os.environ.get("GITHUB_STEP_SUMMARY")
+        if step_summary:
+            with open(step_summary, "a", encoding="utf-8") as handle:
+                handle.write(
+                    "## Wan 2.1 bench failed before generating\n\n````text\n"
+                    + text[-3000:]
+                    + "\n````\n"
+                )
+        return 1
+
+
+def _run_bench(args) -> int:
     started = time.time()
     cfg = settings_from_env()
     for key in ("prompt", "seed", "frames", "steps", "width", "height", "fps", "decoder"):
@@ -477,7 +506,7 @@ def cmd_bench(args) -> int:
     prep_seconds = time.time() - prep_started
     log(f"models ready in {prep_seconds:.1f}s")
 
-    timeout = float(os.environ.get("SEYED_BENCH_TIMEOUT_SEC", "19800"))
+    timeout = float(env_str("SEYED_BENCH_TIMEOUT_SEC", "19800"))
     output = OUT_DIR / f"bench-seed{cfg['seed']}.mp4"
     result = run_generation(output_mp4=output, timeout=timeout, **cfg)
     total_seconds = time.time() - started
@@ -800,9 +829,9 @@ def cmd_worker(args) -> int:
         raise SystemExit("GITHUB_REPOSITORY is not set")
     if not TOKEN:
         raise SystemExit("GITHUB_TOKEN is not set")
-    budget_min = float(os.environ.get("SEYED_WORK_BUDGET_MINUTES", "330"))
-    est_min = float(os.environ.get("SEYED_ESTIMATED_CLIP_MINUTES", "90"))
-    poll_s = float(os.environ.get("SEYED_POLL_SECONDS", "60"))
+    budget_min = float(env_str("SEYED_WORK_BUDGET_MINUTES", "330"))
+    est_min = float(env_str("SEYED_ESTIMATED_CLIP_MINUTES", "90"))
+    poll_s = float(env_str("SEYED_POLL_SECONDS", "60"))
     deadline = time.time() + budget_min * 60
 
     if not args.no_chain:
@@ -877,8 +906,8 @@ def compute_backoff(base: float, cap: float) -> tuple[int, float]:
 
 
 def cmd_backoff(args) -> int:
-    base = float(args.base or os.environ.get("SEYED_BACKOFF_BASE_SECONDS", "600"))
-    cap = float(args.cap or os.environ.get("SEYED_BACKOFF_MAX_SECONDS", "7200"))
+    base = float(args.base or env_str("SEYED_BACKOFF_BASE_SECONDS", "600"))
+    cap = float(args.cap or env_str("SEYED_BACKOFF_MAX_SECONDS", "7200"))
     streak, delay = compute_backoff(base, cap)
     log(
         f"backoff: {streak} previous failed run(s); "

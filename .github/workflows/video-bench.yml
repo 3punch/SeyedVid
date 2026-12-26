@@ -70,12 +70,13 @@ jobs:
 
       - name: Benchmark one clip (real runner timing)
         env:
-          SEYED_PROMPT: ${{ inputs.prompt }}
-          SEYED_FRAMES: ${{ inputs.frames }}
-          SEYED_STEPS: ${{ inputs.steps }}
-          SEYED_WIDTH: ${{ inputs.width }}
-          SEYED_HEIGHT: ${{ inputs.height }}
-          SEYED_DECODER: ${{ inputs.decoder }}
+          # inputs.* is empty on the push trigger, so every value has a fallback.
+          SEYED_PROMPT: ${{ inputs.prompt || 'A red fox runs across a snowy meadow, camera tracks alongside, soft morning light, cinematic, highly detailed' }}
+          SEYED_FRAMES: ${{ inputs.frames || '33' }}
+          SEYED_STEPS: ${{ inputs.steps || '4' }}
+          SEYED_WIDTH: ${{ inputs.width || '832' }}
+          SEYED_HEIGHT: ${{ inputs.height || '480' }}
+          SEYED_DECODER: ${{ inputs.decoder || 'tae' }}
         run: python3 scripts/seyedvid.py bench
 
       - name: Upload bench output (MP4, log, result JSON)
