@@ -1,0 +1,4 @@
+.seyedvid/
+out/
+__pycache__/
+*.pyc

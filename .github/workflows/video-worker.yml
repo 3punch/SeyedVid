@@ -1,0 +1,80 @@
+name: Video worker (24/7 loop)
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Backup trigger every 6 hours. The worker also queues its own next run.
+    - cron: "17 */6 * * *"
+
+permissions:
+  contents: write
+  issues: write
+  actions: write
+
+concurrency:
+  group: seyedvid-worker
+  cancel-in-progress: false
+
+env:
+  SEYED_FRAMES: "49"
+  SEYED_STEPS: "4"
+  SEYED_WIDTH: "832"
+  SEYED_HEIGHT: "480"
+  SEYED_FPS: "16"
+  SEYED_DECODER: "tae"
+  # Worker stops taking new prompts after this many minutes (job timeout is 355).
+  SEYED_WORK_BUDGET_MINUTES: "330"
+  # Update this after the bench run: roughly 2 x the measured sampling time.
+  SEYED_ESTIMATED_CLIP_MINUTES: "90"
+  SEYED_POLL_SECONDS: "60"
+  # Failure backoff: 10 min, doubling per consecutive failed run, capped at 2 h.
+  SEYED_BACKOFF_BASE_SECONDS: "600"
+  SEYED_BACKOFF_MAX_SECONDS: "7200"
+  SEYED_WORKFLOW_FILE: video-worker.yml
+  CHAIN_BRANCH: ${{ github.event.repository.default_branch || github.ref_name }}
+
+jobs:
+  worker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    env:
+      # Automatic token; permissions are set above (actions, contents, issues: write).
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Queue the next worker run (chain)
+        continue-on-error: true
+        run: python3 scripts/seyedvid.py dispatch-next
+
+      - name: Runner info
+        run: |
+          nproc
+          free -h
+          df -h /
+
+      - name: Ensure ffmpeg
+        run: command -v ffmpeg || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg)
+
+      - name: Restore sd.cpp and model cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            .seyedvid/sd-cpp
+            .seyedvid/models
+          key: seyedvid-cpu-models-v1
+          restore-keys: |
+            seyedvid-cpu-models-
+
+      - name: Download models (if the cache missed)
+        run: python3 scripts/seyedvid.py models
+
+      - name: Run queue worker
+        run: python3 scripts/seyedvid.py worker
+
+      # If anything failed (or a model download failed before the worker started),
+      # the queued next run starts as soon as this job ends. Sleep first so a
+      # broken setup does not spin in a tight failure loop.
+      - name: Back off before the next run starts (failure path)
+        if: failure()
+        run: python3 scripts/seyedvid.py backoff || sleep 900

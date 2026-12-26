@@ -1,0 +1,25 @@
+name: Video request
+description: Queue a prompt for the SeyedVid worker (Wan 2.1 T2V 1.3B, 4-step distill, CPU)
+title: "[video] "
+labels:
+  - video
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Write the prompt in English for best results. The worker picks the oldest open
+        request during its next 6-hour run. The video (832×480, 16 fps, about 3 seconds)
+        is posted here as an MP4 link and the issue is closed.
+  - type: textarea
+    id: prompt
+    attributes:
+      label: Prompt
+      placeholder: A red fox runs across a snowy meadow, camera tracks alongside, soft morning light, cinematic
+    validations:
+      required: true
+  - type: input
+    id: seed
+    attributes:
+      label: Seed (optional)
+      description: Leave empty to use the issue number as the seed.
+      placeholder: "42"

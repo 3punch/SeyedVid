@@ -1,0 +1,88 @@
+name: Video bench (Wan 2.1 1.3B, CPU)
+
+on:
+  # Run once automatically when the bench workflow itself changes on main.
+  push:
+    branches:
+      - main
+    paths:
+      - .github/workflows/video-bench.yml
+  workflow_dispatch:
+    inputs:
+      prompt:
+        description: "Prompt for the test clip (English works best)"
+        required: false
+        default: "A red fox runs across a snowy meadow, camera tracks alongside, soft morning light, cinematic, highly detailed"
+      frames:
+        description: "Frames (4n+1: 33, 49, 65, 81)"
+        required: false
+        default: "33"
+      steps:
+        description: "Sampling steps (the 4-step distill model uses 4)"
+        required: false
+        default: "4"
+      width:
+        description: "Width"
+        required: false
+        default: "832"
+      height:
+        description: "Height"
+        required: false
+        default: "480"
+      decoder:
+        description: "Latent decoder: tae (fast, low RAM) or vae (heavier)"
+        type: choice
+        options:
+          - tae
+          - vae
+        default: tae
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Runner info
+        run: |
+          nproc
+          (grep -m1 'model name' /proc/cpuinfo || true)
+          free -h
+          df -h /
+
+      - name: Ensure ffmpeg
+        run: command -v ffmpeg || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg)
+
+      - name: Restore sd.cpp and model cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            .seyedvid/sd-cpp
+            .seyedvid/models
+          key: seyedvid-cpu-models-v1
+          restore-keys: |
+            seyedvid-cpu-models-
+
+      - name: Benchmark one clip (real runner timing)
+        env:
+          SEYED_PROMPT: ${{ inputs.prompt }}
+          SEYED_FRAMES: ${{ inputs.frames }}
+          SEYED_STEPS: ${{ inputs.steps }}
+          SEYED_WIDTH: ${{ inputs.width }}
+          SEYED_HEIGHT: ${{ inputs.height }}
+          SEYED_DECODER: ${{ inputs.decoder }}
+        run: python3 scripts/seyedvid.py bench
+
+      - name: Upload bench output (MP4, log, result JSON)
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: video-bench
+          path: out/
+          retention-days: 14
+          if-no-files-found: warn
