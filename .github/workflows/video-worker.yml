@@ -40,6 +40,11 @@ jobs:
     env:
       # Automatic token; permissions are set above (actions, contents, issues: write).
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # Optional Telegram bot: add the repository secret TELEGRAM_BOT_TOKEN.
+      # Without it the worker only reads the GitHub Issues queue.
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      # Optional: comma-separated chat ids allowed to use the bot (repository variable).
+      TELEGRAM_ALLOWED_CHAT_IDS: ${{ vars.TELEGRAM_ALLOWED_CHAT_IDS }}
     steps:
       - uses: actions/checkout@v7
 

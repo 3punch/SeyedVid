@@ -2,7 +2,7 @@
 
 24/7 CPU video worker on GitHub Actions.
 
-- Prompt queue: GitHub Issues (label `video`).
+- Prompt queue: GitHub Issues (label `video`), or a Telegram bot (optional).
 - Model: **Wan 2.1 T2V 1.3B**, 4-step distilled GGUF (`lightx2v/Wan2.1-T2V-1.3B-Distill-Models`
   conversion), run with [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp) on CPU.
 - Output: MP4 (H.264). Default 832×480, 49 frames, 16 fps (about 3 seconds).
@@ -82,6 +82,47 @@ failure and sleeps first:
 optionally set a seed (default is the issue number). You can also open an issue titled
 `[video] <prompt>`.
 
+## Telegram bot (optional)
+
+Send a prompt to a Telegram bot, get the video back in the same chat.
+
+Setup:
+
+1. In Telegram, open [@BotFather](https://t.me/BotFather), send `/newbot`, and copy the token.
+2. In the GitHub repository: **Settings → Secrets and variables → Actions → New repository
+   secret**. Name: `TELEGRAM_BOT_TOKEN`. Value: the token from BotFather. Do not commit the
+   token to the repository and do not paste it in an issue.
+3. Optional: create a repository **variable** `TELEGRAM_ALLOWED_CHAT_IDS` with your numeric
+   chat id (comma-separated for more people). If it is empty, any chat that finds the bot can
+   queue videos. Send `/id` to the bot to see the chat id.
+4. Start the worker (**Actions → Video worker → Run workflow**) if it is not running yet.
+   A worker that is already running keeps the old environment until its next chained run, so
+   re-run (or cancel and run) the workflow once after adding the secret.
+
+How it works:
+
+1. The worker polls `getUpdates` on every queue poll (about once a minute while idle).
+2. Each text message becomes an issue with labels `video` and `telegram`, and the bot replies
+   `✅ پرامپت ثبت شد (#N)`.
+3. When the clip is ready, the bot sends the video in reply to that message, with the prompt,
+   seed, and release link. On failure it sends a short error message with the issue link.
+4. Commands: `/start` or `/help` shows usage, `/id` shows the chat id. Other `/...` messages
+   are ignored.
+
+Notes:
+
+- The bot only polls while the worker job is running, and a running clip blocks the poll loop.
+  Messages sent during a clip are queued by Telegram and handled right after it (Telegram keeps
+  them for 24 hours). Queued prompts are processed one by one, in order.
+- No extra state is stored: duplicates are detected from the hidden marker in each issue body
+  (`<!-- tg:chat_id:message_id -->`), and processed updates are confirmed on Telegram.
+- Delivery: video by release URL when the file is ≤ 20 MB, multipart upload when ≤ 50 MB,
+  otherwise a text message with the link.
+- Without the `TELEGRAM_BOT_TOKEN` secret the bot is off and the worker only uses the issue
+  queue.
+- Test the token and pending messages once with `python3 scripts/seyedvid.py telegram` (needs
+  `GITHUB_TOKEN`, `GITHUB_REPOSITORY`, `TELEGRAM_BOT_TOKEN`).
+
 ## Settings (`.github/workflows/video-worker.yml`)
 
 | Variable | Default | Meaning |
@@ -93,13 +134,14 @@ optionally set a seed (default is the issue number). You can also open an issue 
 | `SEYED_DECODER` | `tae` | `tae` or `vae` |
 | `SEYED_WORK_BUDGET_MINUTES` | `330` | Work time before the worker exits (job limit is 355) |
 | `SEYED_ESTIMATED_CLIP_MINUTES` | `90` | Update from bench |
-| `SEYED_POLL_SECONDS` | `60` | Queue poll interval when idle |
+| `SEYED_POLL_SECONDS` | `60` | Queue (and Telegram) poll interval when idle |
+| `TELEGRAM_ALLOWED_CHAT_IDS` | empty | Optional repository variable; allowed chat ids |
 | `SEYED_EXTRA_ARGS` | empty | Extra sd-cli flags (optional) |
 | `SEYED_SDCPP_TAG` | empty | Pin a sd.cpp release tag (empty = latest) |
 
 ## Files
 
-- `scripts/seyedvid.py` — download, generate, bench, worker, chain dispatch (stdlib only).
+- `scripts/seyedvid.py` — download, generate, bench, worker, Telegram bot, chain dispatch (stdlib only).
 - `.github/workflows/video-bench.yml` — manual timing test.
 - `.github/workflows/video-worker.yml` — 24/7 chained worker.
 - `.github/ISSUE_TEMPLATE/video.yml` — prompt form (adds label `video`).

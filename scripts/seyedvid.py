@@ -13,6 +13,7 @@ Subcommands:
   bench          measure a real clip timing on this runner and write a summary
   worker         24/7 queue worker (GitHub Issues queue + self-chaining workflow)
   dispatch-next  queue the next worker run via workflow_dispatch
+  telegram       check the Telegram bot and queue new messages once
   backoff        sleep before a failed job hands over to the queued next run
 
 Only the Python standard library, curl, unzip and ffmpeg are required.
@@ -84,6 +85,7 @@ LABELS = {
     "processing": ("fbca04", "The worker is generating this video now"),
     "done": ("0e8a16", "Video generated"),
     "failed": ("d93f3f", "Generation failed; remove 'failed', add 'video' to retry"),
+    "telegram": ("0088cc", "Request came from the Telegram bot"),
 }
 
 TIMING_RE = re.compile(r"([A-Za-z0-9_ .-]+?)\s+completed(?:, taking|\s+in)\s+([0-9.]+)s")
@@ -758,6 +760,249 @@ def failure_comment(prompt: str, cfg: dict, detail: str) -> str:
     )
 
 
+# --------------------------------------------------------------------------- #
+# Telegram bot (prompt intake + video delivery)
+# --------------------------------------------------------------------------- #
+
+TG_MARKER_RE = re.compile(r"<!--\s*tg:(-?\d+):(\d+)\s*-->")
+
+WELCOME_TEXT = (
+    "سلام! 👋\n"
+    "پرامپت ویدیو را به‌صورت یک پیام متنی بفرست (انگلیسی بهترین نتیجه را می‌دهد).\n"
+    "ویدیو ساخته می‌شود و همین‌جا برایت فرستاده می‌شود.\n"
+    "ساخت هر ویدیو ممکن است از چند دقیقه تا چند ساعت طول بکشد؛ درخواست‌ها به ترتیب در صف می‌مانند.\n"
+    "chat id: {chat_id}"
+)
+
+
+def telegram_enabled() -> bool:
+    return bool(env_str("TELEGRAM_BOT_TOKEN", ""))
+
+
+def telegram_origin(issue: dict) -> tuple[int, int] | None:
+    """Return (chat_id, message_id) if the issue came from Telegram."""
+    match = TG_MARKER_RE.search(issue.get("body") or "")
+    if not match:
+        return None
+    return int(match.group(1)), int(match.group(2))
+
+
+def _tg_api(method: str, data: dict | None = None, *, raw: bytes | None = None,
+            content_type: str | None = None, timeout: float = 30):
+    token = env_str("TELEGRAM_BOT_TOKEN", "")
+    if not token:
+        raise RuntimeError("TELEGRAM_BOT_TOKEN is not set")
+    body = raw
+    headers = {"User-Agent": "seyedvid-bot"}
+    if data is not None:
+        body = json.dumps(data).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    elif raw is not None:
+        headers["Content-Type"] = content_type or "application/octet-stream"
+    req = urllib.request.Request(
+        f"https://api.telegram.org/bot{token}/{method}", data=body or b"", headers=headers, method="POST"
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            payload = json.loads(resp.read() or b"{}")
+    except urllib.error.HTTPError as err:
+        detail = err.read().decode("utf-8", "replace")[:300]
+        raise RuntimeError(f"telegram {method} HTTP {err.code}: {detail}") from None
+    except urllib.error.URLError as err:
+        raise RuntimeError(f"telegram {method} network error: {err.reason}") from None
+    except (ValueError, TimeoutError) as err:
+        raise RuntimeError(f"telegram {method} bad response: {err}") from None
+    if not payload.get("ok"):
+        raise RuntimeError(f"telegram {method} failed: {payload.get('description')}")
+    return payload.get("result")
+
+
+def telegram_get_updates(offset: int | None = None) -> list[dict]:
+    data: dict = {"timeout": 0, "limit": 100, "allowed_updates": ["message"]}
+    if offset is not None:
+        data["offset"] = offset
+    return _tg_api("getUpdates", data, timeout=25) or []
+
+
+def telegram_send_message(chat_id: int | str, text: str, reply_to: int | None = None) -> None:
+    data: dict = {"chat_id": chat_id, "text": text, "disable_web_page_preview": True}
+    if reply_to:
+        data["reply_to_message_id"] = reply_to
+    _tg_api("sendMessage", data)
+
+
+def _telegram_upload_video(chat_id: int | str, mp4_path: Path, caption: str,
+                           reply_to: int | None = None) -> None:
+    boundary = "----seyedvid" + os.urandom(8).hex()
+    chunks: list[bytes] = []
+
+    def field(name: str, value: str) -> None:
+        chunks.append(
+            (f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n").encode("utf-8")
+        )
+
+    field("chat_id", str(chat_id))
+    field("caption", caption[:1024])
+    field("supports_streaming", "true")
+    if reply_to:
+        field("reply_to_message_id", str(reply_to))
+    chunks.append(
+        (f"--{boundary}\r\nContent-Disposition: form-data; name=\"video\"; filename=\"{mp4_path.name}\"\r\n"
+         "Content-Type: video/mp4\r\n\r\n").encode("utf-8")
+    )
+    chunks.append(mp4_path.read_bytes())
+    chunks.append(f"\r\n--{boundary}--\r\n".encode("utf-8"))
+    _tg_api(
+        "sendVideo",
+        raw=b"".join(chunks),
+        content_type=f"multipart/form-data; boundary={boundary}",
+        timeout=180,
+    )
+
+
+def telegram_send_video(chat_id: int | str, mp4_path: Path, caption: str,
+                        url: str | None = None, reply_to: int | None = None) -> None:
+    """Send the clip: by release URL when small, else upload the file, else send the link."""
+    size = mp4_path.stat().st_size if mp4_path and mp4_path.exists() else 0
+    if url and size <= 20 * 1024 * 1024:
+        data: dict = {"chat_id": chat_id, "video": url, "caption": caption[:1024], "supports_streaming": True}
+        if reply_to:
+            data["reply_to_message_id"] = reply_to
+        try:
+            _tg_api("sendVideo", data, timeout=60)
+            return
+        except Exception as exc:  # noqa: BLE001 - fall back to uploading the file
+            log(f"telegram sendVideo by URL failed ({exc}); uploading the file instead")
+    if size and size <= 50 * 1024 * 1024:
+        _telegram_upload_video(chat_id, mp4_path, caption, reply_to=reply_to)
+        return
+    telegram_send_message(chat_id, caption + ("\n" + url if url else ""), reply_to=reply_to)
+
+
+def telegram_caption(cfg: dict, url: str | None = None) -> str:
+    text = (
+        "🎬 ویدیو آماده شد\n"
+        f"{cfg['width']}×{cfg['height']} · {cfg['frames']} فریم · seed {cfg['seed']}\n"
+        f"پرامپت: {cfg['prompt'][:600]}"
+    )
+    if url:
+        text += f"\nلینک: {url}"
+    return text if len(text) <= 1024 else text[:1020] + "…"
+
+
+def telegram_notify_success(origin, number: int, cfg: dict, result: dict, mp4: Path, url: str) -> None:
+    if not origin or not telegram_enabled():
+        return
+    chat_id, message_id = origin
+    quiet_call(telegram_send_video, chat_id, mp4, telegram_caption(cfg, url), url, reply_to=message_id)
+    log(f"telegram: video for issue #{number} sent to chat {chat_id}")
+
+
+def telegram_notify_failure(origin, number: int) -> None:
+    if not origin or not telegram_enabled():
+        return
+    chat_id, message_id = origin
+    text = (
+        f"❌ ساخت ویدیو #{number} خطا داد.\n"
+        "می‌توانی پرامپت را دوباره بفرستی تا دوباره در صف قرار بگیرد.\n"
+        f"جزئیات: https://github.com/{REPO}/issues/{number}"
+    )
+    quiet_call(telegram_send_message, chat_id, text, reply_to=message_id)
+
+
+def _telegram_seen_keys() -> set[tuple[int, int]]:
+    keys: set[tuple[int, int]] = set()
+    try:
+        issues = _gh_json(
+            "GET",
+            f"/repos/{REPO}/issues?state=all&labels=telegram&sort=created&direction=desc&per_page=100",
+        )
+    except Exception as exc:  # noqa: BLE001
+        log(f"warning: could not list telegram issues: {exc!r}")
+        return keys
+    for issue in issues or []:
+        origin = telegram_origin(issue)
+        if origin:
+            keys.add(origin)
+    return keys
+
+
+def poll_telegram() -> int:
+    """Turn new Telegram messages into queued issues. Returns the number queued."""
+    if not telegram_enabled():
+        return 0
+    updates = telegram_get_updates()
+    if not updates:
+        return 0
+    seen = _telegram_seen_keys()
+    allowed = {part.strip() for part in env_str("TELEGRAM_ALLOWED_CHAT_IDS", "").split(",") if part.strip()}
+    created = 0
+    for update in updates:
+        message = update.get("message") or {}
+        chat_id = (message.get("chat") or {}).get("id")
+        message_id = message.get("message_id")
+        if chat_id is None or message_id is None:
+            continue
+        key = (int(chat_id), int(message_id))
+        if key in seen:
+            continue
+        text = (message.get("text") or "").strip()
+        if allowed and str(chat_id) not in allowed:
+            quiet_call(telegram_send_message, chat_id,
+                       f"⛔️ این ربات برای این چت فعال نیست. chat id: {chat_id}", reply_to=message_id)
+            continue
+        if text.startswith("/"):
+            head = text.split()[0].split("@")[0].lower()
+            if head in ("/start", "/help"):
+                quiet_call(telegram_send_message, chat_id, WELCOME_TEXT.format(chat_id=chat_id), reply_to=message_id)
+            elif head == "/id":
+                quiet_call(telegram_send_message, chat_id, f"chat id: {chat_id}", reply_to=message_id)
+            continue
+        if len(text) < 3:
+            quiet_call(telegram_send_message, chat_id,
+                       "پرامپت خیلی کوتاه است. پرامپت ویدیو را کامل‌تر بنویس.", reply_to=message_id)
+            continue
+        if len(text) > 2000:
+            text = text[:2000]
+        flat = " ".join(text.split())
+        title = "[video] " + (flat[:60] + ("…" if len(flat) > 60 else ""))
+        body = f"### Prompt\n\n{text}\n\n<!-- tg:{chat_id}:{message_id} -->\n"
+        try:
+            issue = _gh_json(
+                "POST", f"/repos/{REPO}/issues",
+                data={"title": title, "body": body, "labels": ["video", "telegram"]},
+                pass_statuses=(201,),
+            )
+        except Exception as exc:  # noqa: BLE001
+            log(f"telegram: could not create issue for chat {chat_id}: {exc!r}")
+            quiet_call(telegram_send_message, chat_id,
+                       "❌ ثبت پرامپت در صف ناموفق بود. کمی بعد دوباره بفرست.", reply_to=message_id)
+            continue
+        seen.add(key)
+        created += 1
+        number = issue.get("number")
+        log(f"telegram: queued prompt from chat {chat_id} as issue #{number}")
+        quiet_call(telegram_send_message, chat_id,
+                   f"✅ پرامپت ثبت شد (#{number}). ویدیو بعد از ساخت همین‌جا فرستاده می‌شود.", reply_to=message_id)
+    # Confirm the processed updates so Telegram drops them (no state kept between jobs).
+    last_update_id = max(int(update.get("update_id", 0)) for update in updates)
+    quiet_call(telegram_get_updates, last_update_id + 1)
+    return created
+
+
+def cmd_telegram(_args) -> int:
+    if not telegram_enabled():
+        raise SystemExit("TELEGRAM_BOT_TOKEN is not set")
+    if not REPO or not TOKEN:
+        raise SystemExit("GITHUB_REPOSITORY and GITHUB_TOKEN are required")
+    me = _tg_api("getMe")
+    log(f"telegram bot: @{me.get('username')}")
+    ensure_labels()
+    created = poll_telegram()
+    log(f"telegram: {created} new prompt(s) queued")
+    return 0
+
+
 def next_issue() -> dict | None:
     for issue in list_open_issues():
         if is_queue_issue(issue):
@@ -772,6 +1017,7 @@ def process_issue(issue: dict, deadline: float) -> bool:
     prompt, seed = parse_issue(issue)
     cfg["prompt"] = prompt
     cfg["seed"] = seed
+    origin = telegram_origin(issue)
 
     add_labels(number, ["processing"])
     comment_id = post_comment(number, start_comment(prompt, cfg))
@@ -794,6 +1040,7 @@ def process_issue(issue: dict, deadline: float) -> bool:
         quiet_call(add_labels, number, ["failed"])
         quiet_call(remove_label, number, "processing")
         quiet_call(remove_label, number, "video")
+        telegram_notify_failure(origin, number)
         return False
 
     wall = time.time() - started
@@ -807,12 +1054,14 @@ def process_issue(issue: dict, deadline: float) -> bool:
             quiet_call(add_labels, number, ["failed"])
             quiet_call(remove_label, number, "processing")
             quiet_call(remove_label, number, "video")
+            telegram_notify_failure(origin, number)
             return False
         quiet_call(edit_comment, comment_id, success_comment(prompt, cfg, result, asset_url))
         quiet_call(add_labels, number, ["done"])
         quiet_call(remove_label, number, "processing")
         quiet_call(close_issue, number)
         log(f"issue #{number}: done in {wall:.0f}s -> {asset_url}")
+        telegram_notify_success(origin, number, cfg, result, output_mp4, asset_url)
         return False
 
     detail = result.get("log_tail") or f"sd-cli exited with code {result.get('returncode')}"
@@ -821,6 +1070,7 @@ def process_issue(issue: dict, deadline: float) -> bool:
     quiet_call(add_labels, number, ["failed"])
     quiet_call(remove_label, number, "processing")
     quiet_call(remove_label, number, "video")
+    telegram_notify_failure(origin, number)
     return False
 
 
@@ -841,12 +1091,18 @@ def cmd_worker(args) -> int:
         if "processing" in issue_labels(issue):
             quiet_call(remove_label, int(issue["number"]), "processing")
 
-    log(f"worker started: repo {REPO}, budget {budget_min:.0f} min, estimated clip {est_min:.0f} min")
+    tg_on = telegram_enabled()
+    log(
+        f"worker started: repo {REPO}, budget {budget_min:.0f} min, "
+        f"estimated clip {est_min:.0f} min, telegram {'on' if tg_on else 'off'}"
+    )
     while True:
         remaining = deadline - time.time()
         if remaining < 60:
             log("work budget finished; leaving the rest for the next run")
             break
+        if tg_on:
+            quiet_call(poll_telegram)
         issue = next_issue()
         if issue is None:
             time.sleep(min(poll_s, max(1.0, remaining)))
@@ -956,6 +1212,8 @@ def main(argv=None) -> int:
     dispatch = sub.add_parser("dispatch-next", help="queue the next worker run")
     dispatch.add_argument("--branch", default=None)
 
+    sub.add_parser("telegram", help="check the Telegram bot and queue new messages once")
+
     backoff = sub.add_parser("backoff", help="sleep before handing over to the next run")
     backoff.add_argument("--base", type=float, default=None, help="first delay in seconds (default 600)")
     backoff.add_argument("--cap", type=float, default=None, help="maximum delay in seconds (default 7200)")
@@ -968,6 +1226,7 @@ def main(argv=None) -> int:
         "bench": cmd_bench,
         "worker": cmd_worker,
         "dispatch-next": cmd_dispatch_next,
+        "telegram": cmd_telegram,
         "backoff": cmd_backoff,
     }
     return handlers[args.cmd](args)
