@@ -101,9 +101,11 @@ Setup:
 
 How it works:
 
-1. The worker polls `getUpdates` on every queue poll (about once a minute while idle).
-2. Each text message becomes an issue with labels `video` and `telegram`, and the bot replies
-   `✅ پرامپت ثبت شد (#N)`.
+1. A background poller in the worker long-polls Telegram `getUpdates` (25 s wait) for the
+   whole job, so it keeps working while a clip renders.
+2. Each text message becomes an issue with labels `video` and `telegram` within seconds, and
+   the bot replies `✅ پرامپت ثبت شد (#N)`. The main loop wakes at once when a new issue
+   appears.
 3. When the clip is ready, the bot sends the video in reply to that message, with the prompt,
    seed, and release link. On failure it sends a short error message with the issue link.
 4. Commands: `/start` or `/help` shows usage, `/id` shows the chat id. Other `/...` messages
@@ -111,9 +113,11 @@ How it works:
 
 Notes:
 
-- The bot only polls while the worker job is running, and a running clip blocks the poll loop.
-  Messages sent during a clip are queued by Telegram and handled right after it (Telegram keeps
-  them for 24 hours). Queued prompts are processed one by one, in order.
+- Prompts sent during a clip are registered and confirmed immediately, and render later.
+  Clips are still rendered one at a time, oldest issue first, so videos come out in the order
+  the prompts arrived.
+- If no worker job is running (between jobs, or after a stop), Telegram keeps the messages for
+  up to 24 hours and the bot handles them when the worker is back.
 - No extra state is stored: duplicates are detected from the hidden marker in each issue body
   (`<!-- tg:chat_id:message_id -->`), and processed updates are confirmed on Telegram.
 - Delivery: video by release URL when the file is ≤ 20 MB, multipart upload when ≤ 50 MB,

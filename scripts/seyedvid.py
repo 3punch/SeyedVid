@@ -30,6 +30,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 import traceback
 import urllib.error
@@ -817,11 +818,13 @@ def _tg_api(method: str, data: dict | None = None, *, raw: bytes | None = None,
     return payload.get("result")
 
 
-def telegram_get_updates(offset: int | None = None) -> list[dict]:
-    data: dict = {"timeout": 0, "limit": 100, "allowed_updates": ["message"]}
+def telegram_get_updates(offset: int | None = None, wait: float = 0) -> list[dict]:
+    """Fetch updates. wait > 0 long-polls on Telegram's side for that many seconds."""
+    wait = max(0.0, float(wait))
+    data: dict = {"timeout": int(wait), "limit": 100, "allowed_updates": ["message"]}
     if offset is not None:
         data["offset"] = offset
-    return _tg_api("getUpdates", data, timeout=25) or []
+    return _tg_api("getUpdates", data, timeout=max(25.0, wait + 10.0)) or []
 
 
 def telegram_send_message(chat_id: int | str, text: str, reply_to: int | None = None) -> None:
@@ -927,11 +930,11 @@ def _telegram_seen_keys() -> set[tuple[int, int]]:
     return keys
 
 
-def poll_telegram() -> int:
+def poll_telegram(wait: float = 0) -> int:
     """Turn new Telegram messages into queued issues. Returns the number queued."""
     if not telegram_enabled():
         return 0
-    updates = telegram_get_updates()
+    updates = telegram_get_updates(wait=wait)
     if not updates:
         return 0
     seen = _telegram_seen_keys()
@@ -988,6 +991,25 @@ def poll_telegram() -> int:
     last_update_id = max(int(update.get("update_id", 0)) for update in updates)
     quiet_call(telegram_get_updates, last_update_id + 1)
     return created
+
+
+TELEGRAM_LONG_POLL_SECONDS = 25
+
+
+def _telegram_loop(stop_event: threading.Event, wake_event: threading.Event) -> None:
+    """Background poller: queue and confirm Telegram prompts even while a clip renders."""
+    while not stop_event.is_set():
+        try:
+            created = poll_telegram(wait=TELEGRAM_LONG_POLL_SECONDS)
+        except Exception as exc:  # noqa: BLE001 - keep polling after network/API errors
+            log(f"warning: telegram poll failed: {exc!r}")
+            stop_event.wait(5.0)
+            continue
+        if created:
+            wake_event.set()
+        else:
+            stop_event.wait(0.2)
+    log("telegram poller stopped")
 
 
 def cmd_telegram(_args) -> int:
@@ -1092,6 +1114,16 @@ def cmd_worker(args) -> int:
             quiet_call(remove_label, int(issue["number"]), "processing")
 
     tg_on = telegram_enabled()
+    stop_poller = threading.Event()
+    wake = threading.Event()
+    poller = None
+    if tg_on:
+        # Runs beside generation, so new prompts are queued and confirmed right away.
+        poller = threading.Thread(
+            target=_telegram_loop, args=(stop_poller, wake),
+            name="telegram-poller", daemon=True,
+        )
+        poller.start()
     log(
         f"worker started: repo {REPO}, budget {budget_min:.0f} min, "
         f"estimated clip {est_min:.0f} min, telegram {'on' if tg_on else 'off'}"
@@ -1101,12 +1133,13 @@ def cmd_worker(args) -> int:
         if remaining < 60:
             log("work budget finished; leaving the rest for the next run")
             break
-        if tg_on:
-            quiet_call(poll_telegram)
         issue = next_issue()
         if issue is None:
-            time.sleep(min(poll_s, max(1.0, remaining)))
-            continue
+            wake.clear()
+            issue = next_issue()
+            if issue is None:
+                wake.wait(min(poll_s, max(1.0, remaining)))
+                continue
         if remaining < est_min * 60 + 180:
             log(
                 f"not enough time for another clip ({remaining / 60:.0f} min left, "
@@ -1116,6 +1149,9 @@ def cmd_worker(args) -> int:
         if process_issue(issue, deadline):
             break
 
+    if poller is not None:
+        stop_poller.set()
+        poller.join(timeout=3)
     if not args.no_chain:
         quiet_call(dispatch_next)
     log("worker stopped")
