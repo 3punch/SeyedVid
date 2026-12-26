@@ -47,7 +47,9 @@ Use bench to:
 
 ## Step 2: start the 24/7 loop
 
-Run **Actions → Video worker (24/7 loop) → Run workflow** once, or wait for the `schedule`.
+Run **Actions → Video worker (24/7 loop) → Run workflow** once, wait for the `schedule`,
+or push a change to `.github/workflows/video-worker.yml` or `scripts/seyedvid.py` on `main`
+(that pushes trigger the worker automatically).
 Each worker job:
 
 1. Queues the next worker run (`workflow_dispatch`) and then processes the queue.
