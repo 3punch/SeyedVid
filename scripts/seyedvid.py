@@ -4,11 +4,13 @@
 Pipeline:
   GitHub Issue (label `video`)
     -> Wan 2.1 T2V 1.3B (4-step distilled GGUF, lightx2v) via stable-diffusion.cpp
-    -> AVI -> ffmpeg -> MP4
+    -> MusicGen soundtrack WAV (optional, SEYED_AUDIO=1) via torch + transformers
+    -> AVI + WAV -> ffmpeg -> MP4
     -> GitHub Release asset + issue comment
 
 Subcommands:
   models         download sd-cli + model files into .seyedvid/
+  audio-setup    install the MusicGen venv and download the audio model
   generate       run one prompt -> MP4
   bench          measure a real clip timing on this runner and write a summary
   worker         24/7 queue worker (GitHub Issues queue + self-chaining workflow)
@@ -16,7 +18,8 @@ Subcommands:
   telegram       check the Telegram bot and queue new messages once
   backoff        sleep before a failed job hands over to the queued next run
 
-Only the Python standard library, curl, unzip and ffmpeg are required.
+Only the Python standard library, curl, unzip and ffmpeg are required. Audio needs
+torch and transformers in a private venv under .seyedvid/audio/venv (installed on demand).
 """
 
 from __future__ import annotations
@@ -43,6 +46,12 @@ CACHE_DIR = Path(os.environ.get("SEYED_CACHE_DIR", ROOT / ".seyedvid"))
 SDCPP_DIR = CACHE_DIR / "sd-cpp"
 MODELS_DIR = CACHE_DIR / "models"
 OUT_DIR = Path(os.environ.get("SEYED_OUT_DIR", ROOT / "out"))
+AUDIO_DIR = CACHE_DIR / "audio"
+AUDIO_VENV = AUDIO_DIR / "venv"
+AUDIO_HF_HOME = AUDIO_DIR / "hf"
+AUDIO_SCRIPT = ROOT / "scripts" / "seyedvid_audio.py"
+DEFAULT_AUDIO_MODEL = "facebook/musicgen-small"
+MAX_SECONDS_DEFAULT = 5.0
 
 API_BASE = "https://api.github.com"
 UPLOADS_BASE = "https://uploads.github.com"
@@ -239,23 +248,93 @@ def env_str(name: str, default: str) -> str:
     return value or default
 
 
+_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+
+
+def normalize_digits(text: str) -> str:
+    """Convert Persian/Arabic-Indic digits to ASCII digits."""
+    return (text or "").translate(_DIGITS)
+
+
+def seconds_to_frames(seconds: float, fps: int = 16) -> int:
+    """Nearest 4n+1 frame count for a duration (Wan needs 4n+1 frames)."""
+    return max(5, 4 * int(round(float(seconds) * fps / 4)) + 1)
+
+
+def max_seconds() -> float:
+    return float(env_str("SEYED_MAX_SECONDS", str(MAX_SECONDS_DEFAULT)))
+
+
+def clamp_seconds(seconds: float) -> tuple[float, str | None]:
+    """Limit a requested duration to 1..SEYED_MAX_SECONDS; return a note when clamped."""
+    value = float(seconds)
+    top = max_seconds()
+    if value < 1:
+        return 1.0, "مدت به ۱ ثانیه محدود شد (کمینه)."
+    if value > top:
+        return top, f"مدت به {top:g} ثانیه محدود شد (بیشینه)."
+    return value, None
+
+
+def audio_enabled() -> bool:
+    return env_str("SEYED_AUDIO", "0").lower() in ("1", "true", "yes", "on")
+
+
+def audio_model_name() -> str:
+    return env_str("SEYED_AUDIO_MODEL", DEFAULT_AUDIO_MODEL)
+
+
+def audio_minutes() -> float:
+    return float(env_str("SEYED_AUDIO_MINUTES", "10"))
+
+
+def estimate_clip_minutes(frames: int, base_minutes: float, with_audio: bool) -> float:
+    """Clip time grows with the frame count; 49 frames is the measured base."""
+    minutes = base_minutes * frames / 49.0
+    if with_audio:
+        minutes += audio_minutes()
+    return minutes
+
+
 def settings_from_env() -> dict:
     decoder = env_str("SEYED_DECODER", "tae").lower()
     if decoder not in ("tae", "vae"):
         raise ValueError(f"SEYED_DECODER must be tae or vae, not {decoder!r}")
-    frames = int(env_str("SEYED_FRAMES", "49"))
+    fps = int(env_str("SEYED_FPS", "16"))
+    raw_seconds = env_str("SEYED_SECONDS", "")
+    if raw_seconds:
+        seconds, _ = clamp_seconds(float(raw_seconds))
+        frames = seconds_to_frames(seconds, fps)
+    else:
+        frames = int(env_str("SEYED_FRAMES", "49"))
     if frames < 5 or (frames - 1) % 4 != 0:
         raise ValueError(f"frames must be 4n+1 (33, 49, 65, 81), got {frames}")
     return {
         "prompt": env_str("SEYED_PROMPT", DEFAULT_PROMPT),
         "seed": int(env_str("SEYED_SEED", "42")),
         "frames": frames,
+        "seconds": round((frames - 1) / fps, 2),
         "steps": int(env_str("SEYED_STEPS", "4")),
         "width": int(env_str("SEYED_WIDTH", "832")),
         "height": int(env_str("SEYED_HEIGHT", "480")),
-        "fps": int(env_str("SEYED_FPS", "16")),
+        "fps": fps,
         "decoder": decoder,
+        "audio": audio_enabled(),
     }
+
+
+def _merge_generation_args(cfg: dict, args) -> dict:
+    """Overlay CLI arguments on env settings; --seconds wins over --frames."""
+    for key in ("prompt", "seed", "frames", "steps", "width", "height", "fps", "decoder"):
+        value = getattr(args, key, None)
+        if value is not None:
+            cfg[key] = value
+    seconds = getattr(args, "seconds", None)
+    if seconds is not None:
+        clamped, _ = clamp_seconds(seconds)
+        cfg["frames"] = seconds_to_frames(clamped, cfg["fps"])
+    cfg["seconds"] = round((cfg["frames"] - 1) / cfg["fps"], 2)
+    return cfg
 
 
 def build_command(sd_cli: Path, paths: dict[str, Path], cfg: dict, avi: Path) -> list[str]:
@@ -286,6 +365,90 @@ def build_command(sd_cli: Path, paths: dict[str, Path], cfg: dict, avi: Path) ->
     if extra:
         cmd += shlex.split(extra)
     return cmd
+
+
+def _audio_python() -> Path:
+    return AUDIO_VENV / "bin" / "python"
+
+
+def audio_prompt(prompt: str) -> str:
+    prefix = env_str("SEYED_AUDIO_PROMPT_PREFIX", "Ambient soundtrack and sound effects for this scene:")
+    return f"{prefix} {prompt}"
+
+
+def _audio_env() -> dict:
+    env = os.environ.copy()
+    env["HF_HOME"] = str(AUDIO_HF_HOME)
+    env.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
+    env.setdefault("OMP_NUM_THREADS", str(os.cpu_count() or 4))
+    return env
+
+
+def _audio_model_cached(model: str) -> bool:
+    return (AUDIO_HF_HOME / "hub" / ("models--" + model.replace("/", "--"))).exists()
+
+
+def _run_audio(args: list[str], timeout: float | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [str(_audio_python()), str(AUDIO_SCRIPT), *args],
+        capture_output=True, text=True, env=_audio_env(), timeout=timeout,
+    )
+
+
+def ensure_audio_env() -> None:
+    """Create or repair the private venv with CPU torch and transformers."""
+    py = _audio_python()
+    if py.exists():
+        probe = subprocess.run([str(py), "-c", "import torch, transformers"], capture_output=True)
+        if probe.returncode == 0:
+            return
+        log("audio venv is incomplete; rebuilding")
+        shutil.rmtree(AUDIO_VENV, ignore_errors=True)
+    log("installing audio venv (torch CPU + transformers)")
+    AUDIO_DIR.mkdir(parents=True, exist_ok=True)
+    subprocess.run([sys.executable, "-m", "venv", str(AUDIO_VENV)], check=True)
+    pip = str(AUDIO_VENV / "bin" / "pip")
+    base = [pip, "install", "-q", "--disable-pip-version-check", "--no-input"]
+    subprocess.run(base + ["--index-url", "https://download.pytorch.org/whl/cpu", "torch"], check=True)
+    subprocess.run(base + ["transformers"], check=True)
+
+
+def ensure_audio_ready() -> None:
+    """Make the venv and the audio model available. Raises on failure."""
+    ensure_audio_env()
+    model = audio_model_name()
+    if _audio_model_cached(model):
+        return
+    AUDIO_HF_HOME.mkdir(parents=True, exist_ok=True)
+    res = _run_audio(["prepare", "--model", model])
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout or "").strip()[-600:]
+        raise RuntimeError(f"audio model download failed: {detail}")
+    log("audio model ready")
+
+
+def synthesize_audio(prompt: str, seconds: float, output_wav: Path, seed: int | None = None) -> dict:
+    """Generate a soundtrack WAV for the clip (MusicGen). Raises on failure."""
+    if not _audio_python().exists() or not _audio_model_cached(audio_model_name()):
+        ensure_audio_ready()
+    out = Path(output_wav)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.unlink(missing_ok=True)
+    # A little extra so the ffmpeg fade-out lands inside the audio.
+    gen_seconds = min(max(float(seconds) + 0.5, 1.0), 16.0)
+    started = time.time()
+    res = _run_audio(
+        [
+            "generate", "--model", audio_model_name(), "--prompt", audio_prompt(prompt),
+            "--seconds", f"{gen_seconds:.2f}", "--output", str(out), "--seed", str(seed or 0),
+        ],
+        timeout=1200,
+    )
+    if res.returncode != 0 or not out.exists():
+        detail = (res.stderr or res.stdout or "").strip()[-600:]
+        raise RuntimeError(f"audio generation failed: {detail}")
+    log(f"audio ready in {time.time() - started:.1f}s: {out.name} ({out.stat().st_size / 1e6:.2f} MB)")
+    return {"path": str(out), "seconds": round(time.time() - started, 1), "bytes": out.stat().st_size}
 
 
 def run_generation(*, output_mp4: Path, timeout: float | None = None, **cfg) -> dict:
@@ -322,6 +485,8 @@ def run_generation(*, output_mp4: Path, timeout: float | None = None, **cfg) -> 
         "height": cfg.get("height"),
         "fps": cfg.get("fps"),
         "decoder": cfg.get("decoder"),
+        "audio": None,
+        "audio_error": None,
         "log_path": str(log_path),
         "mp4_path": None,
         "mp4_bytes": None,
@@ -356,18 +521,36 @@ def run_generation(*, output_mp4: Path, timeout: float | None = None, **cfg) -> 
         result["log_tail"] = "\n".join(log_text.splitlines()[-30:])
         return result
 
-    encode = subprocess.run(
-        [
-            "ffmpeg", "-y", "-loglevel", "error", "-i", str(avi),
-            "-c:v", "libx264", "-preset", "medium", "-crf", "18",
-            "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(output_mp4),
-        ],
-        capture_output=True, text=True,
-    )
+    wav = output_mp4.with_suffix(".wav")
+    if cfg.get("audio"):
+        try:
+            result["audio"] = synthesize_audio(
+                cfg["prompt"], cfg["frames"] / cfg["fps"], wav, seed=cfg.get("seed")
+            )
+        except Exception as exc:  # noqa: BLE001 - a silent clip is better than no clip
+            result["audio_error"] = f"{type(exc).__name__}: {exc}"
+            log(f"audio failed, encoding a silent clip: {exc!r}")
+
+    encode_cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", str(avi)]
+    if result["audio"] and wav.exists():
+        duration = cfg["frames"] / cfg["fps"]
+        fade_start = max(0.0, duration - 0.5)
+        encode_cmd += [
+            "-i", str(wav),
+            "-filter_complex", f"[1:a]afade=t=out:st={fade_start:.2f}:d=0.5,apad[a]",
+            "-map", "0:v", "-map", "[a]",
+            "-c:a", "aac", "-b:a", "128k", "-ar", "44100",
+        ]
+    encode_cmd += [
+        "-c:v", "libx264", "-preset", "medium", "-crf", "18",
+        "-pix_fmt", "yuv420p", "-shortest", "-movflags", "+faststart", str(output_mp4),
+    ]
+    encode = subprocess.run(encode_cmd, capture_output=True, text=True)
     if encode.returncode != 0 or not output_mp4.exists():
         result["log_tail"] = (encode.stderr or "")[-2000:]
         return result
     avi.unlink(missing_ok=True)
+    wav.unlink(missing_ok=True)
     result.update({
         "ok": True,
         "mp4_path": str(output_mp4),
@@ -424,12 +607,16 @@ def bench_markdown(info: dict, cfg: dict, result: dict, prep_seconds: float, tot
         f"| Disk | {info.get('disk_total_gb', '?')} GB total, {info.get('disk_free_gb', '?')} GB free before start |",
         f"| Model prep | {_fmt_seconds(prep_seconds)} |",
         f"| Result | {'OK' if result.get('ok') else 'FAILED'} |",
-        f"| Settings | {cfg['width']}x{cfg['height']}, {cfg['frames']} frames @ {cfg['fps']} fps, {cfg['steps']} steps, cfg 1, euler/simple, flow-shift 7, decoder `{cfg['decoder']}`, seed `{cfg['seed']}` |",
+        f"| Settings | {cfg['width']}x{cfg['height']}, {cfg['frames']} frames @ {cfg['fps']} fps ({cfg.get('seconds', '?')} s), {cfg['steps']} steps, cfg 1, euler/simple, flow-shift 7, decoder `{cfg['decoder']}`, audio `{'on' if cfg.get('audio') else 'off'}`, seed `{cfg['seed']}` |",
         f"| Total wall (sd.cpp + ffmpeg) | {_fmt_seconds(result.get('wall_seconds'))} |",
     ]
     timings = result.get("timings") or {}
     for name, seconds in timings.items():
         lines.append(f"| sd.cpp: {name} | {_fmt_seconds(seconds)} |")
+    if result.get("audio"):
+        lines.append(f"| Audio (MusicGen) | {_fmt_seconds(result['audio'].get('seconds'))} |")
+    if result.get("audio_error"):
+        lines.append(f"| Audio | FAILED: {str(result['audio_error'])[:200]} |")
     if result.get("mp4_bytes"):
         lines.append(f"| MP4 size | {result['mp4_bytes'] / 1e6:.2f} MB |")
     lines.append(f"| Job wall so far | {_fmt_seconds(total_seconds)} |")
@@ -455,12 +642,14 @@ def cmd_models(_args) -> int:
     return 0
 
 
+def cmd_audio_setup(_args) -> int:
+    ensure_audio_ready()
+    log("audio setup complete")
+    return 0
+
+
 def cmd_generate(args) -> int:
-    cfg = settings_from_env()
-    for key in ("prompt", "seed", "frames", "steps", "width", "height", "fps", "decoder"):
-        value = getattr(args, key, None)
-        if value is not None:
-            cfg[key] = value
+    cfg = _merge_generation_args(settings_from_env(), args)
     output = Path(args.output) if args.output else OUT_DIR / f"clip-seed{cfg['seed']}.mp4"
     result = run_generation(output_mp4=output, timeout=args.timeout, **cfg)
     print(json.dumps(result, indent=2))
@@ -491,11 +680,7 @@ def cmd_bench(args) -> int:
 
 def _run_bench(args) -> int:
     started = time.time()
-    cfg = settings_from_env()
-    for key in ("prompt", "seed", "frames", "steps", "width", "height", "fps", "decoder"):
-        value = getattr(args, key, None)
-        if value is not None:
-            cfg[key] = value
+    cfg = _merge_generation_args(settings_from_env(), args)
     if cfg["decoder"] not in ("tae", "vae"):
         raise SystemExit(f"decoder must be tae or vae, not {cfg['decoder']!r}")
     if cfg["frames"] < 5 or (cfg["frames"] - 1) % 4 != 0:
@@ -666,25 +851,45 @@ def strip_html_comments(text: str) -> str:
     return re.sub(r"<!--.*?-->", "", text or "", flags=re.S)
 
 
-def parse_issue(issue: dict) -> tuple[str, int]:
-    """Extract (prompt, seed) from an issue-form body, a plain body, or the title."""
-    body = strip_html_comments(issue.get("body") or "")
-    sections: dict[str, str] = {}
+def _sections_from_body(body: str) -> dict[str, str]:
+    sections: dict[str, list[str]] = {}
     current: str | None = None
-    buf: list[str] = []
     for line in body.splitlines():
         match = re.match(r"^###\s+(.*?)\s*$", line)
         if match:
-            if current is not None:
-                sections[current] = "\n".join(buf).strip()
             current = match.group(1).strip().lower()
-            buf = []
+            sections.setdefault(current, [])
         elif current is not None:
-            buf.append(line)
-    if current is not None:
-        sections[current] = "\n".join(buf).strip()
+            sections[current].append(line)
+    return {key: "\n".join(value).strip() for key, value in sections.items()}
 
-    prompt = sections.get("prompt", "").strip()
+
+def _section(sections: dict[str, str], *names: str) -> str:
+    """Find a form section; GitHub headings carry the label, e.g. 'Seed (optional)'."""
+    for key, value in sections.items():
+        head = key.split("(")[0].split(":")[0].strip()
+        if head in names:
+            return value
+    return ""
+
+
+def _parse_seconds(text: str) -> float | None:
+    match = re.search(r"\d+(?:\.\d+)?", normalize_digits(text or ""))
+    if not match:
+        return None
+    value = float(match.group(0))
+    return value if value > 0 else None
+
+
+def parse_issue(issue: dict) -> tuple[str, int, float | None]:
+    """Extract (prompt, seed, seconds) from an issue-form body, a plain body, or the title.
+
+    seconds is None when the issue does not ask for a specific duration.
+    """
+    body = strip_html_comments(issue.get("body") or "")
+    sections = _sections_from_body(body)
+
+    prompt = _section(sections, "prompt").strip()
     if not prompt and not sections:
         prompt = body.strip()
     if not prompt:
@@ -694,32 +899,44 @@ def parse_issue(issue: dict) -> tuple[str, int]:
         raise ValueError("issue has an empty prompt")
 
     seed = None
-    raw_seed = sections.get("seed", "").strip()
+    raw_seed = normalize_digits(_section(sections, "seed")).strip()
     if raw_seed.isdigit():
         seed = int(raw_seed)
     if seed is None:
         seed = int(issue["number"])
-    return prompt, seed
+
+    seconds = _parse_seconds(_section(sections, "seconds", "duration", "length", "مدت", "زمان"))
+    return prompt, seed, seconds
 
 
 def _prompt_block(prompt: str) -> str:
     return f"<details><summary>پرامپت</summary>\n\n{prompt}\n\n</details>"
 
 
-def _settings_line(cfg: dict) -> str:
+def _audio_line(cfg: dict, result: dict | None = None) -> str:
+    if not cfg.get("audio"):
+        return "بی‌صدا"
+    if result is not None and result.get("audio"):
+        return f"دارد (MusicGen، {result['audio'].get('seconds', 0):.0f} ثانیه)"
+    if result is not None and result.get("audio_error"):
+        return "ندارد (ساخت صدا خطا داد)"
+    return "دارد (MusicGen)"
+
+
+def _settings_line(cfg: dict, result: dict | None = None) -> str:
     return (
-        f"{cfg['width']}×{cfg['height']} · {cfg['frames']} فریم · {cfg['fps']}fps · "
-        f"{cfg['steps']} استپ · seed `{cfg['seed']}` · دیکودر `{cfg['decoder']}`"
+        f"{cfg['width']}×{cfg['height']} · {cfg['seconds']:g} ثانیه ({cfg['frames']} فریم) · "
+        f"{cfg['fps']}fps · {cfg['steps']} استپ · صدا: {_audio_line(cfg, result)} · "
+        f"seed `{cfg['seed']}` · دیکودر `{cfg['decoder']}`"
     )
 
 
 def start_comment(prompt: str, cfg: dict) -> str:
-    return (
-        "🎬 **در حال ساخت ویدیو**\n\n"
-        f"- تنظیمات: {_settings_line(cfg)}\n"
-        "- این کامنت بعد از پایان کار به‌روز می‌شود.\n\n"
-        + _prompt_block(prompt)
-    )
+    lines = ["🎬 **در حال ساخت ویدیو**", "", f"- تنظیمات: {_settings_line(cfg)}"]
+    if cfg.get("seconds_note"):
+        lines.append(f"- {cfg['seconds_note']}")
+    lines += ["- این کامنت بعد از پایان کار به‌روز می‌شود.", "", _prompt_block(prompt)]
+    return "\n".join(lines)
 
 
 def success_comment(prompt: str, cfg: dict, result: dict, url: str) -> str:
@@ -736,7 +953,7 @@ def success_comment(prompt: str, cfg: dict, result: dict, url: str) -> str:
         "✅ **ویدیو آماده شد**\n\n"
         f"[دانلود ویدیو (MP4)]({url})\n\n"
         f"- زمان: {' · '.join(parts)}\n"
-        f"- تنظیمات: {_settings_line(cfg)}\n"
+        f"- تنظیمات: {_settings_line(cfg, result)}\n"
         + (f"- حجم: {size / 1e6:.2f} MB\n" if size else "")
         + "\n" + _prompt_block(prompt)
     )
@@ -766,11 +983,16 @@ def failure_comment(prompt: str, cfg: dict, detail: str) -> str:
 # --------------------------------------------------------------------------- #
 
 TG_MARKER_RE = re.compile(r"<!--\s*tg:(-?\d+):(\d+)\s*-->")
+# Duration suffix at the end of a Telegram message: "5s", "5 seconds", "5 ثانیه".
+TG_SECONDS_RE = re.compile(
+    r"(?:^|\s)(\d+(?:\.\d+)?)\s*(?:s|sec|secs|second|seconds|ثانیه)\s*[.!]?\s*$", re.I
+)
 
 WELCOME_TEXT = (
     "سلام! 👋\n"
     "پرامپت ویدیو را به‌صورت یک پیام متنی بفرست (انگلیسی بهترین نتیجه را می‌دهد).\n"
-    "ویدیو ساخته می‌شود و همین‌جا برایت فرستاده می‌شود.\n"
+    "ویدیو با صدا (موسیقی و افکت متناسب با صحنه) ساخته می‌شود و همین‌جا برایت فرستاده می‌شود.\n"
+    "مدت ویدیو پیش‌فرض ۳ ثانیه است. برای مدت دیگر، آخر پیام بنویس «5s» یا «5 ثانیه» (۱ تا ۵ ثانیه).\n"
     "ساخت هر ویدیو ممکن است از چند دقیقه تا چند ساعت طول بکشد؛ درخواست‌ها به ترتیب در صف می‌مانند.\n"
     "chat id: {chat_id}"
 )
@@ -949,7 +1171,7 @@ def poll_telegram(wait: float = 0) -> int:
         key = (int(chat_id), int(message_id))
         if key in seen:
             continue
-        text = (message.get("text") or "").strip()
+        text = normalize_digits((message.get("text") or "").strip())
         if allowed and str(chat_id) not in allowed:
             quiet_call(telegram_send_message, chat_id,
                        f"⛔️ این ربات برای این چت فعال نیست. chat id: {chat_id}", reply_to=message_id)
@@ -961,6 +1183,12 @@ def poll_telegram(wait: float = 0) -> int:
             elif head == "/id":
                 quiet_call(telegram_send_message, chat_id, f"chat id: {chat_id}", reply_to=message_id)
             continue
+        seconds: float | None = None
+        seconds_note: str | None = None
+        match = TG_SECONDS_RE.search(text)
+        if match:
+            seconds, seconds_note = clamp_seconds(float(match.group(1)))
+            text = text[:match.start()].strip(" ,،.-")
         if len(text) < 3:
             quiet_call(telegram_send_message, chat_id,
                        "پرامپت خیلی کوتاه است. پرامپت ویدیو را کامل‌تر بنویس.", reply_to=message_id)
@@ -969,7 +1197,10 @@ def poll_telegram(wait: float = 0) -> int:
             text = text[:2000]
         flat = " ".join(text.split())
         title = "[video] " + (flat[:60] + ("…" if len(flat) > 60 else ""))
-        body = f"### Prompt\n\n{text}\n\n<!-- tg:{chat_id}:{message_id} -->\n"
+        body = f"### Prompt\n\n{text}\n"
+        if seconds is not None:
+            body += f"\n### Seconds\n\n{seconds:g}\n"
+        body += f"\n<!-- tg:{chat_id}:{message_id} -->\n"
         try:
             issue = _gh_json(
                 "POST", f"/repos/{REPO}/issues",
@@ -985,8 +1216,13 @@ def poll_telegram(wait: float = 0) -> int:
         created += 1
         number = issue.get("number")
         log(f"telegram: queued prompt from chat {chat_id} as issue #{number}")
-        quiet_call(telegram_send_message, chat_id,
-                   f"✅ پرامپت ثبت شد (#{number}). ویدیو بعد از ساخت همین‌جا فرستاده می‌شود.", reply_to=message_id)
+        confirm = f"✅ پرامپت ثبت شد (#{number})."
+        if seconds is not None:
+            confirm += f" مدت: {seconds:g} ثانیه."
+        if seconds_note:
+            confirm += f" {seconds_note}"
+        confirm += " ویدیو بعد از ساخت همین‌جا فرستاده می‌شود."
+        quiet_call(telegram_send_message, chat_id, confirm, reply_to=message_id)
     # Confirm the processed updates so Telegram drops them (no state kept between jobs).
     last_update_id = max(int(update.get("update_id", 0)) for update in updates)
     quiet_call(telegram_get_updates, last_update_id + 1)
@@ -1036,17 +1272,26 @@ def process_issue(issue: dict, deadline: float) -> bool:
     """Process one issue. Returns True if it hit the job time budget (stop the loop)."""
     number = int(issue["number"])
     cfg = settings_from_env()
-    prompt, seed = parse_issue(issue)
+    prompt, seed, seconds = parse_issue(issue)
     cfg["prompt"] = prompt
     cfg["seed"] = seed
+    cfg["seconds_note"] = None
+    if seconds is not None:
+        value, cfg["seconds_note"] = clamp_seconds(seconds)
+        cfg["frames"] = seconds_to_frames(value, cfg["fps"])
+    cfg["seconds"] = round((cfg["frames"] - 1) / cfg["fps"], 2)
     origin = telegram_origin(issue)
 
     add_labels(number, ["processing"])
     comment_id = post_comment(number, start_comment(prompt, cfg))
     remaining = deadline - time.time()
-    timeout = max(60.0, remaining - 180.0)
+    reserve = 180.0 + (audio_minutes() * 60.0 if cfg.get("audio") else 0.0)
+    timeout = max(60.0, remaining - reserve)
     output_mp4 = OUT_DIR / f"issue-{number}-seed-{seed}.mp4"
-    log(f"issue #{number}: start (seed {seed}, {cfg['frames']}f, timeout {timeout:.0f}s)")
+    log(
+        f"issue #{number}: start (seed {seed}, {cfg['frames']}f / {cfg['seconds']:g}s, "
+        f"audio {cfg['audio']}, timeout {timeout:.0f}s)"
+    )
     started = time.time()
 
     try:
@@ -1102,9 +1347,10 @@ def cmd_worker(args) -> int:
     if not TOKEN:
         raise SystemExit("GITHUB_TOKEN is not set")
     budget_min = float(env_str("SEYED_WORK_BUDGET_MINUTES", "330"))
-    est_min = float(env_str("SEYED_ESTIMATED_CLIP_MINUTES", "90"))
+    est_min = float(env_str("SEYED_ESTIMATED_CLIP_MINUTES", "95"))
     poll_s = float(env_str("SEYED_POLL_SECONDS", "60"))
     deadline = time.time() + budget_min * 60
+    base_cfg = settings_from_env()
 
     if not args.no_chain:
         quiet_call(dispatch_next)
@@ -1124,9 +1370,17 @@ def cmd_worker(args) -> int:
             name="telegram-poller", daemon=True,
         )
         poller.start()
+    if base_cfg["audio"]:
+        try:
+            ensure_audio_ready()
+        except Exception as exc:  # noqa: BLE001 - keep the queue running without sound
+            log(f"warning: audio setup failed; videos will be silent this run: {exc!r}")
+            os.environ["SEYED_AUDIO"] = "0"
+            base_cfg["audio"] = False
     log(
         f"worker started: repo {REPO}, budget {budget_min:.0f} min, "
-        f"estimated clip {est_min:.0f} min, telegram {'on' if tg_on else 'off'}"
+        f"base clip {est_min:.0f} min for 49 frames, audio {'on' if base_cfg['audio'] else 'off'}, "
+        f"telegram {'on' if tg_on else 'off'}"
     )
     while True:
         remaining = deadline - time.time()
@@ -1140,10 +1394,18 @@ def cmd_worker(args) -> int:
             if issue is None:
                 wake.wait(min(poll_s, max(1.0, remaining)))
                 continue
-        if remaining < est_min * 60 + 180:
+        need_frames = base_cfg["frames"]
+        try:
+            _, _, want_seconds = parse_issue(issue)
+        except ValueError:
+            want_seconds = None
+        if want_seconds is not None:
+            need_frames = seconds_to_frames(clamp_seconds(want_seconds)[0], base_cfg["fps"])
+        needed = estimate_clip_minutes(need_frames, est_min, base_cfg["audio"])
+        if remaining < needed * 60 + 180:
             log(
                 f"not enough time for another clip ({remaining / 60:.0f} min left, "
-                f"need ~{est_min:.0f} + 3); stopping"
+                f"need ~{needed:.0f} + 3); stopping"
             )
             break
         if process_issue(issue, deadline):
@@ -1219,6 +1481,8 @@ def _add_generation_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--prompt", default=None)
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--frames", type=int, default=None, help="4n+1: 33, 49, 65, 81")
+    parser.add_argument("--seconds", type=float, default=None,
+                        help="clip length in seconds (1-5); overrides --frames")
     parser.add_argument("--steps", type=int, default=None)
     parser.add_argument("--width", type=int, default=None)
     parser.add_argument("--height", type=int, default=None)
@@ -1233,6 +1497,8 @@ def main(argv=None) -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("models", help="download sd-cli and model files")
+
+    sub.add_parser("audio-setup", help="install the MusicGen venv and download the audio model")
 
     gen = sub.add_parser("generate", help="generate one clip")
     _add_generation_args(gen)
@@ -1258,6 +1524,7 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     handlers = {
         "models": cmd_models,
+        "audio-setup": cmd_audio_setup,
         "generate": cmd_generate,
         "bench": cmd_bench,
         "worker": cmd_worker,

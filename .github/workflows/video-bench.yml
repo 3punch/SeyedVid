@@ -68,6 +68,15 @@ jobs:
           restore-keys: |
             seyedvid-cpu-models-
 
+      - name: Restore audio model cache (MusicGen)
+        uses: actions/cache@v6
+        with:
+          path: .seyedvid/audio/hf
+          key: seyedvid-audio-v1
+
+      - name: Prepare audio toolchain (torch CPU + MusicGen)
+        run: python3 scripts/seyedvid.py audio-setup
+
       - name: Benchmark one clip (real runner timing)
         env:
           # inputs.* is empty on the push trigger, so every value has a fallback.
@@ -77,6 +86,7 @@ jobs:
           SEYED_WIDTH: ${{ inputs.width || '832' }}
           SEYED_HEIGHT: ${{ inputs.height || '480' }}
           SEYED_DECODER: ${{ inputs.decoder || 'tae' }}
+          SEYED_AUDIO: "1"
         run: python3 scripts/seyedvid.py bench
 
       - name: Upload bench output (MP4, log, result JSON)

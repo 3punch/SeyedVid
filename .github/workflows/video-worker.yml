@@ -29,10 +29,15 @@ env:
   SEYED_HEIGHT: "480"
   SEYED_FPS: "16"
   SEYED_DECODER: "tae"
+  # A request can ask for 1 to 5 seconds; longer clips take too long on CPU.
+  SEYED_MAX_SECONDS: "5"
+  # Soundtrack with MusicGen-small (CPU, about 10 min per clip). 0 = silent videos.
+  SEYED_AUDIO: "1"
+  SEYED_AUDIO_MINUTES: "10"
   # Worker stops taking new prompts after this many minutes (job timeout is 355).
   SEYED_WORK_BUDGET_MINUTES: "330"
-  # Update this after the bench run: roughly 2 x the measured sampling time.
-  SEYED_ESTIMATED_CLIP_MINUTES: "90"
+  # Measured on the runner: 49 frames take about 73-90 min; audio adds ~10 min.
+  SEYED_ESTIMATED_CLIP_MINUTES: "95"
   SEYED_POLL_SECONDS: "60"
   # Failure backoff: 10 min, doubling per consecutive failed run, capped at 2 h.
   SEYED_BACKOFF_BASE_SECONDS: "600"
@@ -77,6 +82,12 @@ jobs:
           key: seyedvid-cpu-models-v1
           restore-keys: |
             seyedvid-cpu-models-
+
+      - name: Restore audio model cache (MusicGen)
+        uses: actions/cache@v6
+        with:
+          path: .seyedvid/audio/hf
+          key: seyedvid-audio-v1
 
       - name: Download models (if the cache missed)
         run: python3 scripts/seyedvid.py models

@@ -8,8 +8,8 @@ body:
     attributes:
       value: |
         Write the prompt in English for best results. The worker picks the oldest open
-        request during its next 6-hour run. The video (832×480, 16 fps, about 3 seconds)
-        is posted here as an MP4 link and the issue is closed.
+        request during its next 6-hour run. The video (832×480, 16 fps, default 3 seconds,
+        with a matching music/sound track) is posted here as an MP4 link and the issue is closed.
   - type: textarea
     id: prompt
     attributes:
@@ -17,6 +17,12 @@ body:
       placeholder: A red fox runs across a snowy meadow, camera tracks alongside, soft morning light, cinematic
     validations:
       required: true
+  - type: input
+    id: seconds
+    attributes:
+      label: Seconds (optional)
+      description: Clip length from 1 to 5 seconds. Default is 3. Longer clips take much longer on CPU.
+      placeholder: "3"
   - type: input
     id: seed
     attributes:

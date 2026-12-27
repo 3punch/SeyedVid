@@ -5,7 +5,9 @@
 - Prompt queue: GitHub Issues (label `video`), or a Telegram bot (optional).
 - Model: **Wan 2.1 T2V 1.3B**, 4-step distilled GGUF (`lightx2v/Wan2.1-T2V-1.3B-Distill-Models`
   conversion), run with [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp) on CPU.
-- Output: MP4 (H.264). Default 832×480, 49 frames, 16 fps (about 3 seconds).
+- Output: MP4 (H.264 + AAC). Default 832×480, 3 seconds (49 frames @ 16 fps). A request
+  can ask for 1 to 5 seconds.
+- Sound: a matching soundtrack from **MusicGen-small** (CPU) is muxed into the MP4.
 - Loop: every 6-hour job queues the next one with `workflow_dispatch` (no PAT needed), and a
   6-hour `schedule` is the backup trigger. A `concurrency` group keeps exactly one worker running.
 
@@ -31,15 +33,15 @@ The repository must be **public** (free standard runners, 4 vCPU / 16 GB RAM) fo
 Run **Actions → Video bench (Wan 2.1 1.3B, CPU) → Run workflow**. It also runs automatically
 when `.github/workflows/video-bench.yml` changes on `main`.
 
-The job downloads sd.cpp plus models, generates one clip, and writes a table to the job
-summary: CPU/RAM/disk, model prep time, sampling time, decode time, total wall time, and the
-MP4 (also uploaded as the `video-bench` artifact).
+The job downloads sd.cpp plus models, generates one clip with sound, and writes a table to the
+job summary: CPU/RAM/disk, model prep time, sampling time, decode time, audio time, total
+wall time, and the MP4 (also uploaded as the `video-bench` artifact).
 
 Use bench to:
 
-1. Confirm the model loads and the clip looks right.
-2. Set `SEYED_ESTIMATED_CLIP_MINUTES` in `.github/workflows/video-worker.yml` to roughly
-   2× the measured sampling time.
+1. Confirm the model loads and the clip looks right (picture and sound).
+2. Set `SEYED_ESTIMATED_CLIP_MINUTES` in `.github/workflows/video-worker.yml` to the measured
+   wall time for 49 frames (it currently is `95`: real runs for 49 frames took 73 and 90 min).
 3. Pick the default `frames`/`decoder` for the worker:
    - frames: `33` (2 s), `49` (3 s), `65` (4 s), `81` (5 s). Must be `4n+1`.
    - decoder: `tae` (tiny decoder, low RAM, fast, slightly softer) or `vae`
@@ -56,8 +58,10 @@ Each worker job:
 2. Takes the oldest open issue that has the `video` label (or a title starting with `[video]`).
 3. Generates the clip, uploads it as an asset of the `videos` release, posts the link in the
    issue, adds `done`, and closes the issue.
-4. Stops taking new prompts when less than `SEYED_ESTIMATED_CLIP_MINUTES + 3` minutes remain
-   in the 330-minute budget, exits, and the queued run starts immediately.
+4. Stops taking new prompts when there is not enough budget left for the next clip. The
+   estimate is `SEYED_ESTIMATED_CLIP_MINUTES` scaled by the frame count, plus
+   `SEYED_AUDIO_MINUTES` when sound is on, plus 3 minutes of margin. The job exits and the
+   queued run starts immediately.
 5. If a clip is still running when the budget ends, the process is stopped, the issue stays
    open, and the next run retries it.
 
@@ -81,8 +85,21 @@ failure and sleeps first:
 ## Queue a prompt
 
 **Issues → New issue → Video request.** Write the prompt in English (best results for Wan),
-optionally set a seed (default is the issue number). You can also open an issue titled
-`[video] <prompt>`.
+optionally set **Seconds** (1 to 5, default 3) and a seed (default is the issue number). You
+can also open an issue titled `[video] <prompt>`.
+
+## Duration and sound
+
+- **Duration:** set the **Seconds** field in the issue form. Allowed range is 1 to 5 seconds
+  (`SEYED_MAX_SECONDS`); other values are clamped and the issue comment says so. Frames are
+  the nearest `4n+1` for 16 fps: 1 s = 17, 2 s = 33, 3 s = 49, 4 s = 65, 5 s = 81.
+- **Time grows with length:** 49 frames (3 s) took 73–90 min on the runner. A 5 s clip needs
+  about 150 min, so only one clip fits in a 330-minute job.
+- **Sound:** the worker generates a MusicGen-small soundtrack from a scene description with
+  the prompt (`Ambient soundtrack and sound effects for this scene: <prompt>`) and muxes it
+  into the MP4 (AAC 128 kbps, 0.5 s fade-out). Stop with `SEYED_AUDIO=0` for silent clips.
+- **If audio fails** the clip is still delivered, without sound, and the comment shows
+  `صدا: ندارد (ساخت صدا خطا داد)`. MusicGen-small weights are CC-BY-NC 4.0 (non-commercial).
 
 ## Telegram bot (optional)
 
@@ -112,6 +129,8 @@ How it works:
    seed, and release link. On failure it sends a short error message with the issue link.
 4. Commands: `/start` or `/help` shows usage, `/id` shows the chat id. Other `/...` messages
    are ignored.
+5. Duration: end the message with `5s`, `5 seconds` or `5 ثانیه` (Persian digits work too).
+   The bot confirms the duration and clamps it to 1–5 seconds.
 
 Notes:
 
@@ -133,13 +152,17 @@ Notes:
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `SEYED_FRAMES` | `49` | Frames, `4n+1` |
+| `SEYED_FRAMES` | `49` | Default frames, `4n+1` (3 s); overridden by a request's seconds |
+| `SEYED_MAX_SECONDS` | `5` | Longest clip a request can ask for |
+| `SEYED_AUDIO` | `1` (worker) / `0` (local) | `1` adds a MusicGen soundtrack, `0` = silent |
+| `SEYED_AUDIO_MODEL` | `facebook/musicgen-small` | Audio model |
+| `SEYED_AUDIO_MINUTES` | `10` | Time reserved for audio per clip |
 | `SEYED_STEPS` | `4` | Steps (the 4-step distill model uses 4) |
 | `SEYED_WIDTH` / `SEYED_HEIGHT` | `832` / `480` | Resolution |
 | `SEYED_FPS` | `16` | Output fps |
 | `SEYED_DECODER` | `tae` | `tae` or `vae` |
 | `SEYED_WORK_BUDGET_MINUTES` | `330` | Work time before the worker exits (job limit is 355) |
-| `SEYED_ESTIMATED_CLIP_MINUTES` | `90` | Update from bench |
+| `SEYED_ESTIMATED_CLIP_MINUTES` | `95` | Measured time for 49 frames; scaled by frames |
 | `SEYED_POLL_SECONDS` | `60` | Queue (and Telegram) poll interval when idle |
 | `TELEGRAM_ALLOWED_CHAT_IDS` | empty | Optional repository variable; allowed chat ids |
 | `SEYED_EXTRA_ARGS` | empty | Extra sd-cli flags (optional) |
@@ -147,7 +170,8 @@ Notes:
 
 ## Files
 
-- `scripts/seyedvid.py` — download, generate, bench, worker, Telegram bot, chain dispatch (stdlib only).
+- `scripts/seyedvid.py` — download, generate, bench, worker, Telegram bot, audio setup, chain dispatch (stdlib only).
+- `scripts/seyedvid_audio.py` — MusicGen text-to-audio helper (runs in the `.seyedvid/audio/venv` venv).
 - `.github/workflows/video-bench.yml` — manual timing test.
 - `.github/workflows/video-worker.yml` — 24/7 chained worker.
 - `.github/ISSUE_TEMPLATE/video.yml` — prompt form (adds label `video`).
@@ -163,9 +187,15 @@ Notes:
 | `wan_2.1_vae.safetensors` | 0.25 GB |
 | `taew2_1.safetensors` | 0.02 GB |
 
-About 6 GB total. No Python packages are installed (no torch, no pip cache). The Actions
-cache limit is 10 GB. The standard `ubuntu-latest` runner has 4 vCPU / 16 GB RAM / 14 GB SSD
-in a public repository (2 vCPU / 8 GB RAM in a private one), so keep the repository public.
+| `models--facebook--musicgen-small` (audio) | 2.6 GB |
+
+About 6 GB of video models plus 2.6 GB of audio model. The audio cache
+(`.seyedvid/audio/hf`, key `seyedvid-audio-v1`) holds only the model. The torch CPU venv
+(`.seyedvid/audio/venv`, about 1.3 GB) is not cached: the worker installs torch and
+transformers on each fresh runner (a couple of minutes). The Actions cache limit is 10 GB,
+so the total stays below it. The standard `ubuntu-latest` runner has 4 vCPU / 16 GB RAM /
+14 GB SSD in a public repository (2 vCPU / 8 GB RAM in a private one), so keep the
+repository public.
 
 ## Notes
 
@@ -173,8 +203,10 @@ in a public repository (2 vCPU / 8 GB RAM in a private one), so keep the reposit
   deploying, or publishing the repository's own project, and not for unrelated continuous
   workloads. A 24/7 bot on a public repo can be limited by GitHub. If that becomes a problem,
   run the same worker on a self-hosted runner or a free GPU (for example Kaggle T4 x2).
-- Timings on the runner are unknown until the bench runs; the first bench may take hours for a
-  33-frame clip. Start with `frames=33` and `decoder=tae`.
+- Measured runner time for 49 frames at 832×480, 4 steps, `tae`: 5391 s (about 90 min) and
+  4385 s (about 73 min) for the first two real clips. Audio adds a few minutes.
+- MusicGen-small is tuned for music and ambience, not speech. The soundtrack is generated
+  with the same prompt as the video, so it fits the scene only loosely.
 - The `videos` release holds all output MP4s. Release assets are limited to 2 GB each.
 - The 4-step GGUF is a community conversion (anonymous Hugging Face account) of
   `lightx2v/Wan2.1-T2V-1.3B-Distill-Models`. Swap the URL in `scripts/seyedvid.py` if you
