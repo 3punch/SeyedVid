@@ -9,7 +9,10 @@ body:
       value: |
         Write the prompt in English for best results. The worker picks the oldest open
         request during its next 6-hour run. The video (832×480, 16 fps, default 3 seconds,
-        with a matching music/sound track) is posted here as an MP4 link and the issue is closed.
+        up to 600 seconds (ten minutes), with a matching music/sound track) is posted here
+        as an MP4 link and the issue is closed. Long videos are saved as chunks and resumed
+        across worker runs until the final MP4 is ready; if a long soundtrack fails or times
+        out, the worker saves a silent fallback and delivers the video without sound.
   - type: textarea
     id: prompt
     attributes:
@@ -21,7 +24,7 @@ body:
     id: seconds
     attributes:
       label: Seconds (optional)
-      description: Clip length from 1 to 5 seconds. Default is 3. Longer clips take much longer on CPU.
+      description: Clip length from 1 to SEYED_MAX_SECONDS seconds (600 by default). Default is 3; enter 600 for 10 minutes. Multi-minute videos are built and saved across several worker runs.
       placeholder: "3"
   - type: input
     id: seed

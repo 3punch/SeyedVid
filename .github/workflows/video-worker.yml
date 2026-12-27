@@ -29,13 +29,18 @@ env:
   SEYED_HEIGHT: "480"
   SEYED_FPS: "16"
   SEYED_DECODER: "tae"
-  # A request can ask for 1 to 5 seconds; longer clips take too long on CPU.
-  SEYED_MAX_SECONDS: "5"
-  # Soundtrack with MusicGen-small (CPU, about 10 min per clip). 0 = silent videos.
+  # Requests can ask for 1 to 600 seconds (up to ten minutes). Multi-minute
+  # requests are persisted as Wan-safe chunks and resumed across worker runs.
+  SEYED_MAX_SECONDS: "600"
+  SEYED_CHUNK_LONG: "1"
+  SEYED_RESUMABLE_LONG: "1"
+  # Soundtrack with MusicGen-small (CPU, about 10 min per short clip; long clips
+  # generate one full-length soundtrack after their image chunks are ready). 0 = silent.
   SEYED_AUDIO: "1"
   SEYED_AUDIO_MINUTES: "10"
-  # Worker stops taking new prompts after this many minutes (job timeout is 355).
-  SEYED_WORK_BUDGET_MINUTES: "330"
+  # Worker stops taking new prompts after this many minutes. The remaining 20
+  # minutes of the 360-minute job are reserved for setup, final audio/encoding and upload.
+  SEYED_WORK_BUDGET_MINUTES: "340"
   # Measured on the runner: 49 frames take about 73-90 min; audio adds ~10 min.
   SEYED_ESTIMATED_CLIP_MINUTES: "95"
   SEYED_POLL_SECONDS: "60"
@@ -48,7 +53,7 @@ env:
 jobs:
   worker:
     runs-on: ubuntu-latest
-    timeout-minutes: 355
+    timeout-minutes: 360
     env:
       # Automatic token; permissions are set above (actions, contents, issues: write).
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
