@@ -6,8 +6,12 @@
 - Model: **Wan 2.1 T2V 1.3B**, 4-step distilled GGUF (`lightx2v/Wan2.1-T2V-1.3B-Distill-Models`
   conversion), run with [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp) on CPU.
 - Output: MP4 (H.264 + AAC). Default 832×480, 3 seconds (49 frames @ 16 fps). A request
-  can ask for 1 to 5 seconds.
-- Sound: a matching soundtrack from **MusicGen-small** (CPU) is muxed into the MP4.
+  can ask for 1 to 600 seconds (ten minutes; configurable with `SEYED_MAX_SECONDS`).
+  Requests over 5 seconds are generated as Wan-safe chunks and stitched into one MP4
+  (set `SEYED_CHUNK_LONG=0` to try one long model window).
+- Sound: short clips get a matching soundtrack from **MusicGen-small** (CPU). Long
+  renders generate one full-length soundtrack after their video chunks are ready; if
+  audio generation fails or times out, the worker delivers the video with silence.
 - Loop: every 6-hour job queues the next one with `workflow_dispatch` (no PAT needed), and a
   6-hour `schedule` is the backup trigger. A `concurrency` group keeps exactly one worker running.
 
@@ -43,9 +47,13 @@ Use bench to:
 2. Set `SEYED_ESTIMATED_CLIP_MINUTES` in `.github/workflows/video-worker.yml` to the measured
    wall time for 49 frames (it currently is `95`: real runs for 49 frames took 73 and 90 min).
 3. Pick the default `frames`/`decoder` for the worker:
-   - frames: `33` (2 s), `49` (3 s), `65` (4 s), `81` (5 s). Must be `4n+1`.
+   - frames: `33` (2 s), `49` (3 s), `65` (4 s), `81` (5 s), `161` (about 10 s when stitched), `2881` (about 3 minutes), or `9601` (about 10 minutes). Must be `4n+1`.
    - decoder: `tae` (tiny decoder, low RAM, fast, slightly softer) or `vae`
      (full Wan VAE, heavier RAM/time; uses `--vae-tiling`).
+
+   The bench workflow also accepts **Seconds** (for example `10`, `180`, or `600`); when set, it
+   overrides **Frames** and uses the same long-video chunking path as the worker. For a
+   multi-minute render, use the worker so completed chunks can be resumed between runs.
 
 ## Step 2: start the 24/7 loop
 
@@ -57,13 +65,15 @@ Each worker job:
 1. Queues the next worker run (`workflow_dispatch`) and then processes the queue.
 2. Takes the oldest open issue that has the `video` label (or a title starting with `[video]`).
 3. Generates the clip, uploads it as an asset of the `videos` release, posts the link in the
-   issue, adds `done`, and closes the issue.
-4. Stops taking new prompts when there is not enough budget left for the next clip. The
+   issue, adds `done`, and closes the issue. For a multi-minute request, each Wan-sized chunk
+   is uploaded immediately under a deterministic issue/fingerprint name; the worker can finish
+   several chunks in one run and resumes at the first missing chunk in the next run.
+4. Stops taking new prompts when there is not enough budget left for the next short clip. The
    estimate is `SEYED_ESTIMATED_CLIP_MINUTES` scaled by the frame count, plus
-   `SEYED_AUDIO_MINUTES` when sound is on, plus 3 minutes of margin. The job exits and the
-   queued run starts immediately.
+   `SEYED_AUDIO_MINUTES` when sound is on, plus 3 minutes of margin. Long requests use their
+   own chunk-by-chunk budget check so a nearly finished video can still be finalized.
 5. If a clip is still running when the budget ends, the process is stopped, the issue stays
-   open, and the next run retries it.
+   open, and the next run retries it. Completed long-video chunks are not discarded.
 
 To stop the loop: cancel the queued worker run and disable the workflow
 (**Actions → Video worker → ⋯ → Disable workflow**).
@@ -85,21 +95,43 @@ failure and sleeps first:
 ## Queue a prompt
 
 **Issues → New issue → Video request.** Write the prompt in English (best results for Wan),
-optionally set **Seconds** (1 to 5, default 3) and a seed (default is the issue number). You
-can also open an issue titled `[video] <prompt>`.
+optionally set **Seconds** (1 to 600, default 3; enter `600` for ten minutes) and a seed
+(default is the issue number). You can also open an issue titled `[video] <prompt>`.
 
 ## Duration and sound
 
-- **Duration:** set the **Seconds** field in the issue form. Allowed range is 1 to 5 seconds
+- **Duration:** set the **Seconds** field in the issue form. Allowed range is 1 to 600 seconds
   (`SEYED_MAX_SECONDS`); other values are clamped and the issue comment says so. Frames are
-  the nearest `4n+1` for 16 fps: 1 s = 17, 2 s = 33, 3 s = 49, 4 s = 65, 5 s = 81.
+  the nearest `4n+1` for 16 fps: 1 s = 17, 2 s = 33, 3 s = 49, 4 s = 65, 5 s = 81,
+  10 s = 161, 180 s = 2881, and 600 s = 9601. Telegram also accepts a suffix such as
+  `10 minutes` or `۱۰ دقیقه`. The ten-minute cap is only a safety default; raise
+  `SEYED_MAX_SECONDS` for longer requests, since chunking and resumption scale with the
+  requested frame count.
+- **Long videos:** Wan 2.1 T2V is most reliable at 81 frames (about 5 s). With the default
+  `SEYED_CHUNK_LONG=1`, a longer request is split into valid chunks of at most 81 frames,
+  each chunk gets a deterministic distinct seed, and ffmpeg joins them and trims the final
+  file to the requested frame count. In the worker, chunks are stored as release assets and
+  resumed across Actions runs (`SEYED_RESUMABLE_LONG=1`), so a ten-minute request does not
+  have to fit into one 360-minute job. One soundtrack is generated for the full duration after
+  the image chunks are complete. This is a multi-shot stitch, not a guarantee of one continuous
+  camera move; for a truly continuous long shot, use an I2V/VACE continuation workflow or a
+  model trained for long videos. Set `SEYED_CHUNK_LONG=0` only to experiment with one long
+  model window (quality may degrade).
 - **Time grows with length:** 49 frames (3 s) took 73–90 min on the runner. A 5 s clip needs
-  about 150 min, so only one clip fits in a 330-minute job.
+  about 150 min. A multi-minute request needs many model runs and can take hours or days;
+  the worker budget is 340 minutes with a 360-minute job limit, and its persistent chunks let
+  later runs continue. At the current settings, a 600-second request is 120 Wan-sized chunks
+  and will need many CPU worker runs. Use the bench workflow to measure a long request before
+  relying on it.
 - **Sound:** the worker generates a MusicGen-small soundtrack from a scene description with
   the prompt (`Ambient soundtrack and sound effects for this scene: <prompt>`) and muxes it
-  into the MP4 (AAC 128 kbps, 0.5 s fade-out). Stop with `SEYED_AUDIO=0` for silent clips.
-- **If audio fails** the clip is still delivered, without sound, and the comment shows
-  `صدا: ندارد (ساخت صدا خطا داد)`. MusicGen-small weights are CC-BY-NC 4.0 (non-commercial).
+  into the MP4 (AAC 128 kbps, 0.5 s fade-out). Short clips use the usual audio path. Long
+  clips generate one soundtrack after all image chunks are ready, with a deadline tied to the
+  worker budget; stop with `SEYED_AUDIO=0` for silent clips.
+- **If audio fails or times out** the clip is still delivered, without sound, and the comment
+  shows `صدا: ندارد (ساخت صدا خطا داد)`. For long renders the silent fallback is saved with the
+  other release assets so a later run can finish the MP4 without repeating MusicGen.
+  MusicGen-small weights are CC-BY-NC 4.0 (non-commercial).
 
 ## Telegram bot (optional)
 
@@ -129,8 +161,10 @@ How it works:
    seed, and release link. On failure it sends a short error message with the issue link.
 4. Commands: `/start` or `/help` shows usage, `/id` shows the chat id. Other `/...` messages
    are ignored.
-5. Duration: end the message with `5s`, `5 seconds` or `5 ثانیه` (Persian digits work too).
-   The bot confirms the duration and clamps it to 1–5 seconds.
+5. Duration: end the message with `600s`, `10 minutes`, or `۱۰ دقیقه`
+   (Persian digits work too). The bot confirms the duration and clamps it to
+   `SEYED_MAX_SECONDS` (600 seconds by default).
+   Over 5 seconds uses stitched chunks and, in the worker, resumable chunk storage.
 
 Notes:
 
@@ -139,8 +173,9 @@ Notes:
   the prompts arrived.
 - If no worker job is running (between jobs, or after a stop), Telegram keeps the messages for
   up to 24 hours and the bot handles them when the worker is back.
-- No extra state is stored: duplicates are detected from the hidden marker in each issue body
+- Telegram duplicate detection uses the hidden marker in each issue body
   (`<!-- tg:chat_id:message_id -->`), and processed updates are confirmed on Telegram.
+  Multi-minute chunk state is separate and stored as release assets, not in Telegram.
 - Delivery: video by release URL when the file is ≤ 20 MB, multipart upload when ≤ 50 MB,
   otherwise a text message with the link.
 - Without the `TELEGRAM_BOT_TOKEN` secret the bot is off and the worker only uses the issue
@@ -153,16 +188,18 @@ Notes:
 | Variable | Default | Meaning |
 |---|---|---|
 | `SEYED_FRAMES` | `49` | Default frames, `4n+1` (3 s); overridden by a request's seconds |
-| `SEYED_MAX_SECONDS` | `5` | Longest clip a request can ask for |
+| `SEYED_MAX_SECONDS` | `600` | Longest clip a request can ask for (configurable) |
+| `SEYED_CHUNK_LONG` | `1` (worker) / `1` (local) | `1` stitches requests over 81 frames; `0` sends one long model window |
+| `SEYED_RESUMABLE_LONG` | `1` (worker) | `1` persists long-video chunks and resumes them across Actions runs |
 | `SEYED_AUDIO` | `1` (worker) / `0` (local) | `1` adds a MusicGen soundtrack, `0` = silent |
 | `SEYED_AUDIO_MODEL` | `facebook/musicgen-small` | Audio model |
-| `SEYED_AUDIO_MINUTES` | `10` | Time reserved for audio per clip |
+| `SEYED_AUDIO_MINUTES` | `10` | Short-clip audio estimate/reserve; long audio uses the worker deadline |
 | `SEYED_STEPS` | `4` | Steps (the 4-step distill model uses 4) |
 | `SEYED_WIDTH` / `SEYED_HEIGHT` | `832` / `480` | Resolution |
 | `SEYED_FPS` | `16` | Output fps |
 | `SEYED_DECODER` | `tae` | `tae` or `vae` |
-| `SEYED_WORK_BUDGET_MINUTES` | `330` | Work time before the worker exits (job limit is 355) |
-| `SEYED_ESTIMATED_CLIP_MINUTES` | `95` | Measured time for 49 frames; scaled by frames |
+| `SEYED_WORK_BUDGET_MINUTES` | `340` | Work time before the worker exits (job limit is 360) |
+| `SEYED_ESTIMATED_CLIP_MINUTES` | `95` | Measured time for 49 frames; scaled by frames (approximate for stitched clips) |
 | `SEYED_POLL_SECONDS` | `60` | Queue (and Telegram) poll interval when idle |
 | `TELEGRAM_ALLOWED_CHAT_IDS` | empty | Optional repository variable; allowed chat ids |
 | `SEYED_EXTRA_ARGS` | empty | Extra sd-cli flags (optional) |
@@ -207,7 +244,8 @@ repository public.
   4385 s (about 73 min) for the first two real clips. Audio adds a few minutes.
 - MusicGen-small is tuned for music and ambience, not speech. The soundtrack is generated
   with the same prompt as the video, so it fits the scene only loosely.
-- The `videos` release holds all output MP4s. Release assets are limited to 2 GB each.
+- The `videos` release holds all output MP4s plus resumable long-video chunk and soundtrack
+  assets. Release assets are limited to 2 GB each.
 - The 4-step GGUF is a community conversion (anonymous Hugging Face account) of
   `lightx2v/Wan2.1-T2V-1.3B-Distill-Models`. Swap the URL in `scripts/seyedvid.py` if you
   prefer another conversion.
