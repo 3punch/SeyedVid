@@ -1,3 +1,4 @@
+import argparse
 import importlib.util
 import subprocess
 import tempfile
@@ -18,10 +19,91 @@ class DurationTests(unittest.TestCase):
     def test_long_duration_uses_wan_frame_alignment(self):
         self.assertEqual(seyedvid.seconds_to_frames(5), 81)
         self.assertEqual(seyedvid.seconds_to_frames(10), 161)
-        with mock.patch.dict("os.environ", {"SEYED_MAX_SECONDS": "10"}):
+        with mock.patch.dict(
+            "os.environ", {"SEYED_MIN_SECONDS": "1", "SEYED_MAX_SECONDS": "10"}
+        ):
             value, note = seyedvid.clamp_seconds(12)
             self.assertEqual(value, 10)
             self.assertIsNotNone(note)
+
+    def test_short_requests_are_raised_to_ten_minutes(self):
+        with mock.patch.dict(
+            "os.environ",
+            {
+                "SEYED_MIN_SECONDS": "600",
+                "SEYED_MAX_SECONDS": "600",
+                "SEYED_SECONDS": "",
+                "SEYED_FRAMES": "",
+            },
+        ):
+            value, note = seyedvid.clamp_seconds(3)
+            self.assertEqual(value, 600)
+            self.assertIsNotNone(note)
+            cfg = seyedvid.settings_from_env()
+            self.assertEqual(cfg["frames"], 9601)
+            self.assertEqual(cfg["seconds"], 600)
+
+    def test_short_frame_settings_are_raised_to_ten_minutes(self):
+        with mock.patch.dict(
+            "os.environ",
+            {
+                "SEYED_MIN_SECONDS": "600",
+                "SEYED_MAX_SECONDS": "600",
+                "SEYED_SECONDS": "",
+                "SEYED_FRAMES": "49",
+            },
+        ):
+            cfg = seyedvid.settings_from_env()
+        self.assertEqual(cfg["frames"], 9601)
+        self.assertEqual(cfg["seconds"], 600)
+        self.assertIsNotNone(cfg["seconds_note"])
+
+    def test_cli_frame_override_cannot_bypass_the_minimum(self):
+        with mock.patch.dict(
+            "os.environ",
+            {
+                "SEYED_MIN_SECONDS": "600",
+                "SEYED_MAX_SECONDS": "600",
+                "SEYED_SECONDS": "",
+                "SEYED_FRAMES": "",
+            },
+        ):
+            args = argparse.Namespace(
+                prompt=None, seed=None, frames=49, steps=None, width=None,
+                height=None, fps=None, decoder=None, seconds=None,
+            )
+            cfg = seyedvid._merge_generation_args(seyedvid.settings_from_env(), args)
+        self.assertEqual(cfg["frames"], 9601)
+        self.assertEqual(cfg["seconds"], 600)
+        self.assertIsNotNone(cfg["seconds_note"])
+
+    def test_frame_settings_respect_the_maximum(self):
+        with mock.patch.dict(
+            "os.environ",
+            {
+                "SEYED_MIN_SECONDS": "1",
+                "SEYED_MAX_SECONDS": "10",
+                "SEYED_SECONDS": "",
+                "SEYED_FRAMES": "2881",
+            },
+        ):
+            cfg = seyedvid.settings_from_env()
+        self.assertEqual(cfg["frames"], 161)
+        self.assertEqual(cfg["seconds"], 10)
+        self.assertIsNotNone(cfg["seconds_note"])
+
+    def test_benchmark_can_opt_out_of_long_minimum(self):
+        with mock.patch.dict(
+            "os.environ",
+            {
+                "SEYED_MIN_SECONDS": "1",
+                "SEYED_MAX_SECONDS": "600",
+                "SEYED_FRAMES": "49",
+                "SEYED_SECONDS": "",
+            },
+        ):
+            cfg = seyedvid.settings_from_env()
+            self.assertEqual(cfg["frames"], 49)
 
     def test_chunks_are_valid_and_preserve_requested_frame_count(self):
         for frames in range(5, 1002, 4):
@@ -38,8 +120,12 @@ class DurationTests(unittest.TestCase):
         self.assertEqual(seyedvid._parse_seconds("۳ دقیقه"), 180)
         self.assertEqual(seyedvid._parse_seconds("2 min"), 120)
         self.assertEqual(seyedvid._parse_seconds("10 minutes"), 600)
-        with mock.patch.dict("os.environ", {"SEYED_MAX_SECONDS": "600"}):
-            self.assertEqual(seyedvid.clamp_seconds(180), (180.0, None))
+        with mock.patch.dict(
+            "os.environ", {"SEYED_MIN_SECONDS": "600", "SEYED_MAX_SECONDS": "600"}
+        ):
+            value, note = seyedvid.clamp_seconds(180)
+            self.assertEqual(value, 600)
+            self.assertIsNotNone(note)
             self.assertEqual(seyedvid.clamp_seconds(600), (600.0, None))
             frames = seyedvid.seconds_to_frames(600)
             self.assertEqual(frames, 9601)
@@ -49,7 +135,9 @@ class DurationTests(unittest.TestCase):
             self.assertEqual(sum(chunks) - trim, frames)
 
     def test_longer_than_ten_minutes_can_be_enabled(self):
-        with mock.patch.dict("os.environ", {"SEYED_MAX_SECONDS": "900"}):
+        with mock.patch.dict(
+            "os.environ", {"SEYED_MIN_SECONDS": "600", "SEYED_MAX_SECONDS": "900"}
+        ):
             value, note = seyedvid.clamp_seconds(720)
             self.assertEqual(value, 720)
             self.assertIsNone(note)
@@ -59,17 +147,20 @@ class DurationTests(unittest.TestCase):
             self.assertEqual(len(chunks), 144)
             self.assertEqual(sum(chunks) - trim, frames)
 
-    def test_issue_duration_accepts_minutes(self):
+    def test_short_issue_duration_is_raised_to_ten_minutes(self):
         issue = {
             "number": 8,
             "title": "[video] a scene",
             "body": "### Prompt\n\na scene\n\n### Seconds (optional)\n\n3 minutes\n",
         }
-        with mock.patch.dict("os.environ", {"SEYED_MAX_SECONDS": "600"}):
+        with mock.patch.dict(
+            "os.environ", {"SEYED_MIN_SECONDS": "600", "SEYED_MAX_SECONDS": "600"}
+        ):
             cfg, prompt, seed = seyedvid.config_for_issue(issue)
         self.assertEqual(prompt, "a scene")
         self.assertEqual(seed, 8)
-        self.assertEqual(cfg["frames"], 2881)
+        self.assertEqual(cfg["seconds"], 600)
+        self.assertEqual(cfg["frames"], 9601)
 
     def test_ten_minute_issue_uses_resumable_chunks(self):
         issue = {

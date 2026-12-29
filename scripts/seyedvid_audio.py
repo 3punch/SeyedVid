@@ -86,7 +86,9 @@ def main(argv=None) -> int:
     gen = sub.add_parser("generate", help="write one WAV clip for a prompt")
     gen.add_argument("--model", default=DEFAULT_MODEL)
     gen.add_argument("--prompt", required=True)
-    gen.add_argument("--seconds", type=float, default=3.0)
+    # Keep standalone audio output long-only; callers can explicitly request a
+    # shorter benchmark clip by passing --seconds.
+    gen.add_argument("--seconds", type=float, default=600.0)
     gen.add_argument("--output", required=True)
     gen.add_argument("--seed", type=int, default=0)
 

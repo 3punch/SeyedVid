@@ -91,6 +91,8 @@ jobs:
           SEYED_WIDTH: ${{ inputs.width || '832' }}
           SEYED_HEIGHT: ${{ inputs.height || '480' }}
           SEYED_DECODER: ${{ inputs.decoder || 'tae' }}
+          # Benchmarks may intentionally use short clips to measure runner speed.
+          SEYED_MIN_SECONDS: "1"
           SEYED_CHUNK_LONG: "1"
           SEYED_AUDIO: "1"
         run: python3 scripts/seyedvid.py bench

@@ -4,7 +4,7 @@
 Pipeline:
   GitHub Issue (label `video`)
     -> Wan 2.1 T2V 1.3B (4-step distilled GGUF, lightx2v) via stable-diffusion.cpp
-       (long requests use Wan-safe chunks; the worker persists them across runs)
+       (requests use Wan-safe chunks by default; the worker persists them across runs)
     -> MusicGen soundtrack WAV (optional, SEYED_AUDIO=1) via torch + transformers
     -> AVI + WAV -> ffmpeg -> MP4
     -> GitHub Release asset + issue comment
@@ -57,7 +57,11 @@ DEFAULT_AUDIO_MODEL = "facebook/musicgen-small"
 # Wan 2.1 is most reliable at 81 frames (about 5 seconds at 16 fps). Longer
 # requests are stitched from safe chunks by default; see split_video_frames().
 WAN_MAX_FRAMES = 81
+# SeyedVid is a long-video worker: requests are raised to at least ten minutes
+# unless a caller explicitly lowers SEYED_MIN_SECONDS for a benchmark.
+MIN_SECONDS_DEFAULT = 600.0
 MAX_SECONDS_DEFAULT = 600.0
+DEFAULT_SECONDS_DEFAULT = MIN_SECONDS_DEFAULT
 RESUMABLE_VERSION = 1
 
 API_BASE = "https://api.github.com"
@@ -322,19 +326,65 @@ def split_video_frames(frames: int, max_frames: int = WAN_MAX_FRAMES) -> tuple[l
     return chunks, sum(chunks) - frames
 
 
+def min_seconds() -> float:
+    """Minimum accepted duration; the worker defaults to ten minutes."""
+    return float(env_str("SEYED_MIN_SECONDS", str(MIN_SECONDS_DEFAULT)))
+
+
 def max_seconds() -> float:
     return float(env_str("SEYED_MAX_SECONDS", str(MAX_SECONDS_DEFAULT)))
 
 
+def duration_bounds() -> tuple[float, float]:
+    bottom, top = min_seconds(), max_seconds()
+    if bottom < 1:
+        raise ValueError("SEYED_MIN_SECONDS must be at least 1 second")
+    if bottom > top:
+        raise ValueError("SEYED_MIN_SECONDS cannot exceed SEYED_MAX_SECONDS")
+    return bottom, top
+
+
+def default_seconds() -> float:
+    """Default to ten minutes, bounded by the configured duration range."""
+    bottom, top = duration_bounds()
+    return min(top, max(DEFAULT_SECONDS_DEFAULT, bottom))
+
+
 def clamp_seconds(seconds: float) -> tuple[float, str | None]:
-    """Limit a requested duration to 1..SEYED_MAX_SECONDS; return a note when clamped."""
+    """Clamp a request to the configured long-video duration range."""
     value = float(seconds)
-    top = max_seconds()
-    if value < 1:
-        return 1.0, "مدت به ۱ ثانیه محدود شد (کمینه)."
+    bottom, top = duration_bounds()
+    if value < bottom:
+        return bottom, f"مدت به {bottom:g} ثانیه محدود شد (کمینه)."
     if value > top:
         return top, f"مدت به {top:g} ثانیه محدود شد (بیشینه)."
     return value, None
+
+
+def enforce_duration_bounds(cfg: dict) -> dict:
+    """Clamp frame-based settings to the configured duration range.
+
+    This is used at user-facing configuration boundaries. The low-level
+    single-window generator remains available for Wan chunk workers and benches.
+    """
+    bottom, top = duration_bounds()
+    fps = int(cfg["fps"])
+    minimum_frames = seconds_to_frames(bottom, fps)
+    maximum_frames = seconds_to_frames(top, fps)
+    frames = int(cfg["frames"])
+    note = None
+    if frames < minimum_frames:
+        frames = minimum_frames
+        note = f"مدت به {bottom:g} ثانیه محدود شد (کمینه)."
+    elif frames > maximum_frames:
+        frames = maximum_frames
+        note = f"مدت به {top:g} ثانیه محدود شد (بیشینه)."
+    if note:
+        existing = cfg.get("seconds_note")
+        cfg["seconds_note"] = f"{existing} {note}" if existing and existing != note else note
+    cfg["frames"] = frames
+    cfg["seconds"] = round((frames - 1) / fps, 2)
+    return cfg
 
 
 def audio_enabled() -> bool:
@@ -363,14 +413,19 @@ def settings_from_env() -> dict:
         raise ValueError(f"SEYED_DECODER must be tae or vae, not {decoder!r}")
     fps = int(env_str("SEYED_FPS", "16"))
     raw_seconds = env_str("SEYED_SECONDS", "")
+    raw_frames = env_str("SEYED_FRAMES", "")
+    seconds_note = None
     if raw_seconds:
-        seconds, _ = clamp_seconds(float(raw_seconds))
+        seconds, seconds_note = clamp_seconds(float(raw_seconds))
         frames = seconds_to_frames(seconds, fps)
+    elif raw_frames:
+        frames = int(raw_frames)
     else:
-        frames = int(env_str("SEYED_FRAMES", "49"))
+        seconds, seconds_note = clamp_seconds(default_seconds())
+        frames = seconds_to_frames(seconds, fps)
     if frames < 5 or (frames - 1) % 4 != 0:
         raise ValueError(f"frames must be 4n+1 with a minimum of 5, got {frames}")
-    return {
+    cfg = {
         "prompt": env_str("SEYED_PROMPT", DEFAULT_PROMPT),
         "seed": int(env_str("SEYED_SEED", "42")),
         "frames": frames,
@@ -381,7 +436,9 @@ def settings_from_env() -> dict:
         "fps": fps,
         "decoder": decoder,
         "audio": audio_enabled(),
+        "seconds_note": seconds_note,
     }
+    return enforce_duration_bounds(cfg)
 
 
 def _merge_generation_args(cfg: dict, args) -> dict:
@@ -392,10 +449,11 @@ def _merge_generation_args(cfg: dict, args) -> dict:
             cfg[key] = value
     seconds = getattr(args, "seconds", None)
     if seconds is not None:
-        clamped, _ = clamp_seconds(seconds)
+        clamped, seconds_note = clamp_seconds(seconds)
         cfg["frames"] = seconds_to_frames(clamped, cfg["fps"])
+        cfg["seconds_note"] = seconds_note
     cfg["seconds"] = round((cfg["frames"] - 1) / cfg["fps"], 2)
-    return cfg
+    return enforce_duration_bounds(cfg)
 
 
 def build_command(sd_cli: Path, paths: dict[str, Path], cfg: dict, avi: Path) -> list[str]:
@@ -495,7 +553,7 @@ def synthesize_audio(
     """Generate a soundtrack WAV for the clip (MusicGen). Raises on failure.
 
     ``timeout`` is configurable because a multi-minute soundtrack can need more
-    (or less) time than the short-clip default.  A timeout is still an audio
+    (or less) time than the default.  A timeout is still an audio
     failure; the caller can retain the video chunks and retry later.
     """
     if not _audio_python().exists() or not _audio_model_cached(audio_model_name()):
@@ -882,7 +940,7 @@ def run_chunked_generation(*, output_mp4: Path, timeout: float | None = None, **
 
 
 def run_generation(*, output_mp4: Path, timeout: float | None = None, **cfg) -> dict:
-    """Generate one clip, stitching long requests when chunking is enabled."""
+    """Generate one video, stitching long requests when chunking is enabled."""
     if int(cfg.get("frames", 0)) > WAN_MAX_FRAMES and long_video_chunks_enabled():
         return run_chunked_generation(output_mp4=output_mp4, timeout=timeout, **cfg)
     return _run_single_generation(output_mp4=output_mp4, timeout=timeout, **cfg)
@@ -1300,7 +1358,7 @@ def config_for_issue(issue: dict, base_cfg: dict | None = None) -> tuple[dict, s
         value, cfg["seconds_note"] = clamp_seconds(seconds)
         cfg["frames"] = seconds_to_frames(value, cfg["fps"])
     cfg["seconds"] = round((cfg["frames"] - 1) / cfg["fps"], 2)
-    return cfg, prompt, seed
+    return enforce_duration_bounds(cfg), prompt, seed
 
 
 def long_fingerprint(cfg: dict) -> str:
@@ -1446,8 +1504,8 @@ TG_MINUTES_RE = re.compile(
 WELCOME_TEXT = (
     "سلام! 👋\n"
     "پرامپت ویدیو را به‌صورت یک پیام متنی بفرست (انگلیسی بهترین نتیجه را می‌دهد).\n"
-    "ویدیو با صدا (موسیقی و افکت متناسب با صحنه) ساخته می‌شود و همین‌جا برایت فرستاده می‌شود؛ اگر صدا خطا بدهد، بدون صدا تحویل می‌شود.\n"
-    "مدت ویدیو پیش‌فرض ۳ ثانیه است. برای مدت دیگر، آخر پیام بنویس «600s» یا «10 minutes» (۱ تا {max_seconds} ثانیه).\n"
+    "ویدیوی طولانی با صدا (موسیقی و افکت متناسب با صحنه) ساخته می‌شود و همین‌جا برایت فرستاده می‌شود؛ اگر صدا خطا بدهد، بدون صدا تحویل می‌شود.\n"
+    "مدت پیش‌فرض {default_seconds} ثانیه و کمینه {min_seconds} ثانیه است. برای مدت دیگر، آخر پیام بنویس «600s» یا «10 minutes» ({min_seconds} تا {max_seconds} ثانیه).\n"
     "ویدیوهای چنددقیقه‌ای قطعه‌قطعه در چند جاب ساخته و ذخیره می‌شوند تا از دست نروند.\n"
     "ساخت هر ویدیو ممکن است از چند دقیقه تا چند روز طول بکشد؛ درخواست‌ها به ترتیب در صف می‌مانند.\n"
     "chat id: {chat_id}"
@@ -1643,7 +1701,12 @@ def poll_telegram(wait: float = 0) -> int:
             if head in ("/start", "/help"):
                 quiet_call(
                     telegram_send_message, chat_id,
-                    WELCOME_TEXT.format(chat_id=chat_id, max_seconds=f"{max_seconds():g}"),
+                    WELCOME_TEXT.format(
+                        chat_id=chat_id,
+                        default_seconds=f"{default_seconds():g}",
+                        min_seconds=f"{min_seconds():g}",
+                        max_seconds=f"{max_seconds():g}",
+                    ),
                     reply_to=message_id,
                 )
             elif head == "/id":
@@ -2163,7 +2226,7 @@ def cmd_worker(args) -> int:
             if should_resume_long(issue_cfg):
                 # Resumable requests make their own budget-aware decision and
                 # keep a processing label while deferring, so they cannot block
-                # shorter requests or prevent a nearly finished video finalizing.
+                # other requests or prevent a nearly finished video finalizing.
                 needed = 0.0
             else:
                 needed = estimate_clip_minutes(
@@ -2249,9 +2312,9 @@ def cmd_backoff(args) -> int:
 def _add_generation_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--prompt", default=None)
     parser.add_argument("--seed", type=int, default=None)
-    parser.add_argument("--frames", type=int, default=None, help="4n+1; 81 or less is one Wan window")
+    parser.add_argument("--frames", type=int, default=None, help="4n+1 frames; values are clamped to the configured duration range")
     parser.add_argument("--seconds", type=float, default=None,
-                        help=f"clip length in seconds (up to SEYED_MAX_SECONDS, default {max_seconds():g}); overrides --frames")
+                        help=f"video length in seconds (minimum {min_seconds():g}, maximum {max_seconds():g}); overrides --frames")
     parser.add_argument("--steps", type=int, default=None)
     parser.add_argument("--width", type=int, default=None)
     parser.add_argument("--height", type=int, default=None)
@@ -2269,12 +2332,12 @@ def main(argv=None) -> int:
 
     sub.add_parser("audio-setup", help="install the MusicGen venv and download the audio model")
 
-    gen = sub.add_parser("generate", help="generate one clip")
+    gen = sub.add_parser("generate", help="generate one long video")
     _add_generation_args(gen)
     gen.add_argument("--output", default=None)
     gen.add_argument("--timeout", type=float, default=None)
 
-    bench = sub.add_parser("bench", help="measure one real clip on this runner")
+    bench = sub.add_parser("bench", help="measure one real benchmark clip on this runner")
     _add_generation_args(bench)
 
     worker = sub.add_parser("worker", help="run the 24/7 issue-queue worker")
