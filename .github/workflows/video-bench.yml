@@ -14,9 +14,13 @@ on:
         required: false
         default: "A red fox runs across a snowy meadow, camera tracks alongside, soft morning light, cinematic, highly detailed"
       frames:
-        description: "Frames (4n+1: 33, 49, 65, 81)"
+        description: "Frames (4n+1; 81 is one Wan window, 161 is about 10 seconds when stitched)"
         required: false
         default: "33"
+      seconds:
+        description: "Duration in seconds (overrides frames; use the worker for multi-minute renders)"
+        required: false
+        default: ""
       steps:
         description: "Sampling steps (the 4-step distill model uses 4)"
         required: false
@@ -44,7 +48,7 @@ permissions:
 jobs:
   bench:
     runs-on: ubuntu-latest
-    timeout-minutes: 355
+    timeout-minutes: 360
     steps:
       - uses: actions/checkout@v7
 
@@ -82,10 +86,14 @@ jobs:
           # inputs.* is empty on the push trigger, so every value has a fallback.
           SEYED_PROMPT: ${{ inputs.prompt || 'A red fox runs across a snowy meadow, camera tracks alongside, soft morning light, cinematic, highly detailed' }}
           SEYED_FRAMES: ${{ inputs.frames || '33' }}
+          SEYED_SECONDS: ${{ inputs.seconds || '' }}
           SEYED_STEPS: ${{ inputs.steps || '4' }}
           SEYED_WIDTH: ${{ inputs.width || '832' }}
           SEYED_HEIGHT: ${{ inputs.height || '480' }}
           SEYED_DECODER: ${{ inputs.decoder || 'tae' }}
+          # Benchmarks may intentionally use short clips to measure runner speed.
+          SEYED_MIN_SECONDS: "1"
+          SEYED_CHUNK_LONG: "1"
           SEYED_AUDIO: "1"
         run: python3 scripts/seyedvid.py bench
 

@@ -4,6 +4,7 @@
 Pipeline:
   GitHub Issue (label `video`)
     -> Wan 2.1 T2V 1.3B (4-step distilled GGUF, lightx2v) via stable-diffusion.cpp
+       (requests use Wan-safe chunks by default; the worker persists them across runs)
     -> MusicGen soundtrack WAV (optional, SEYED_AUDIO=1) via torch + transformers
     -> AVI + WAV -> ffmpeg -> MP4
     -> GitHub Release asset + issue comment
@@ -25,6 +26,7 @@ torch and transformers in a private venv under .seyedvid/audio/venv (installed o
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -39,6 +41,7 @@ import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
+import wave
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -51,7 +54,15 @@ AUDIO_VENV = AUDIO_DIR / "venv"
 AUDIO_HF_HOME = AUDIO_DIR / "hf"
 AUDIO_SCRIPT = ROOT / "scripts" / "seyedvid_audio.py"
 DEFAULT_AUDIO_MODEL = "facebook/musicgen-small"
-MAX_SECONDS_DEFAULT = 5.0
+# Wan 2.1 is most reliable at 81 frames (about 5 seconds at 16 fps). Longer
+# requests are stitched from safe chunks by default; see split_video_frames().
+WAN_MAX_FRAMES = 81
+# SeyedVid is a long-video worker: requests are raised to at least ten minutes
+# unless a caller explicitly lowers SEYED_MIN_SECONDS for a benchmark.
+MIN_SECONDS_DEFAULT = 600.0
+MAX_SECONDS_DEFAULT = 600.0
+DEFAULT_SECONDS_DEFAULT = MIN_SECONDS_DEFAULT
+RESUMABLE_VERSION = 1
 
 API_BASE = "https://api.github.com"
 UPLOADS_BASE = "https://uploads.github.com"
@@ -118,11 +129,11 @@ def quiet_call(fn, *args, **kwargs):
 # HTTP (GitHub API + downloads)
 # --------------------------------------------------------------------------- #
 
-def _gh(method, path, *, data=None, raw=None, content_type=None,
+def _gh(method, path, *, data=None, raw=None, content_type=None, accept=None,
         pass_statuses=(200, 201, 204), timeout=60):
     url = path if path.startswith("http") else API_BASE + path
     headers = {
-        "Accept": "application/vnd.github+json",
+        "Accept": accept or "application/vnd.github+json",
         "X-GitHub-Api-Version": "2022-11-28",
         "User-Agent": "seyedvid-worker",
     }
@@ -261,19 +272,119 @@ def seconds_to_frames(seconds: float, fps: int = 16) -> int:
     return max(5, 4 * int(round(float(seconds) * fps / 4)) + 1)
 
 
+def long_video_chunks_enabled() -> bool:
+    """Whether requests above one Wan window should be generated as chunks."""
+    return env_str("SEYED_CHUNK_LONG", "1").lower() in ("1", "true", "yes", "on")
+
+
+def resumable_long_enabled() -> bool:
+    """Whether the worker should persist long-video chunks between Actions runs."""
+    return env_str("SEYED_RESUMABLE_LONG", "1").lower() in ("1", "true", "yes", "on")
+
+
+def should_resume_long(cfg: dict) -> bool:
+    return (
+        int(cfg.get("frames", 0)) > WAN_MAX_FRAMES
+        and long_video_chunks_enabled()
+        and resumable_long_enabled()
+    )
+
+
+def split_video_frames(frames: int, max_frames: int = WAN_MAX_FRAMES) -> tuple[list[int], int]:
+    """Split a Wan frame count into valid, independent generation windows.
+
+    Wan requires ``4n+1`` frames.  If the requested video needs more than
+    ``max_frames``, each chunk is kept in that safe range and the small number
+    of extra frames produced by the chunk boundaries is trimmed during the
+    final ffmpeg encode.  The second return value is that trim count.
+
+    For example, 161 frames becomes ``[81, 81]`` with one frame trimmed, while
+    129 frames becomes ``[65, 65]`` with one frame trimmed.
+    """
+    frames = int(frames)
+    max_frames = int(max_frames)
+    if frames < 5 or (frames - 1) % 4:
+        raise ValueError(f"frames must be 4n+1 with a minimum of 5, got {frames}")
+    if max_frames < 5 or (max_frames - 1) % 4:
+        raise ValueError(f"max_frames must be 4n+1 with a minimum of 5, got {max_frames}")
+    if frames <= max_frames:
+        return [frames], 0
+
+    # Write every chunk as 4*k+1.  The requested frame count is 4*n+1;
+    # distributing n latent units over the chunks makes their sum exceed the
+    # requested count by exactly (number_of_chunks - 1) frames.
+    latent_units = (frames - 1) // 4
+    max_units = (max_frames - 1) // 4
+    count = (latent_units + max_units - 1) // max_units
+    base, extra = divmod(latent_units, count)
+    if base < 1 or base > max_units:
+        raise ValueError(f"cannot split {frames} frames into chunks of at most {max_frames}")
+    units = [base + (1 if index < extra else 0) for index in range(count)]
+    if any(unit < 1 or unit > max_units for unit in units):
+        raise ValueError(f"cannot split {frames} frames into chunks of at most {max_frames}")
+    chunks = [4 * unit + 1 for unit in units]
+    return chunks, sum(chunks) - frames
+
+
+def min_seconds() -> float:
+    """Minimum accepted duration; the worker defaults to ten minutes."""
+    return float(env_str("SEYED_MIN_SECONDS", str(MIN_SECONDS_DEFAULT)))
+
+
 def max_seconds() -> float:
     return float(env_str("SEYED_MAX_SECONDS", str(MAX_SECONDS_DEFAULT)))
 
 
+def duration_bounds() -> tuple[float, float]:
+    bottom, top = min_seconds(), max_seconds()
+    if bottom < 1:
+        raise ValueError("SEYED_MIN_SECONDS must be at least 1 second")
+    if bottom > top:
+        raise ValueError("SEYED_MIN_SECONDS cannot exceed SEYED_MAX_SECONDS")
+    return bottom, top
+
+
+def default_seconds() -> float:
+    """Default to ten minutes, bounded by the configured duration range."""
+    bottom, top = duration_bounds()
+    return min(top, max(DEFAULT_SECONDS_DEFAULT, bottom))
+
+
 def clamp_seconds(seconds: float) -> tuple[float, str | None]:
-    """Limit a requested duration to 1..SEYED_MAX_SECONDS; return a note when clamped."""
+    """Clamp a request to the configured long-video duration range."""
     value = float(seconds)
-    top = max_seconds()
-    if value < 1:
-        return 1.0, "مدت به ۱ ثانیه محدود شد (کمینه)."
+    bottom, top = duration_bounds()
+    if value < bottom:
+        return bottom, f"مدت به {bottom:g} ثانیه محدود شد (کمینه)."
     if value > top:
         return top, f"مدت به {top:g} ثانیه محدود شد (بیشینه)."
     return value, None
+
+
+def enforce_duration_bounds(cfg: dict) -> dict:
+    """Clamp frame-based settings to the configured duration range.
+
+    This is used at user-facing configuration boundaries. The low-level
+    single-window generator remains available for Wan chunk workers and benches.
+    """
+    bottom, top = duration_bounds()
+    fps = int(cfg["fps"])
+    minimum_frames = seconds_to_frames(bottom, fps)
+    maximum_frames = seconds_to_frames(top, fps)
+    frames = int(cfg["frames"])
+    note = None
+    if frames < minimum_frames:
+        frames = minimum_frames
+        note = f"مدت به {bottom:g} ثانیه محدود شد (کمینه)."
+    elif frames > maximum_frames:
+        frames = maximum_frames
+        note = f"مدت به {top:g} ثانیه محدود شد (بیشینه)."
+    if note:
+        existing = cfg.get("seconds_note")
+        cfg["seconds_note"] = f"{existing} {note}" if existing and existing != note else note
+    cfg["frames"] = frames
+    cfg["seconds"] = round((frames - 1) / fps, 2)
+    return cfg
 
 
 def audio_enabled() -> bool:
@@ -302,14 +413,19 @@ def settings_from_env() -> dict:
         raise ValueError(f"SEYED_DECODER must be tae or vae, not {decoder!r}")
     fps = int(env_str("SEYED_FPS", "16"))
     raw_seconds = env_str("SEYED_SECONDS", "")
+    raw_frames = env_str("SEYED_FRAMES", "")
+    seconds_note = None
     if raw_seconds:
-        seconds, _ = clamp_seconds(float(raw_seconds))
+        seconds, seconds_note = clamp_seconds(float(raw_seconds))
         frames = seconds_to_frames(seconds, fps)
+    elif raw_frames:
+        frames = int(raw_frames)
     else:
-        frames = int(env_str("SEYED_FRAMES", "49"))
+        seconds, seconds_note = clamp_seconds(default_seconds())
+        frames = seconds_to_frames(seconds, fps)
     if frames < 5 or (frames - 1) % 4 != 0:
-        raise ValueError(f"frames must be 4n+1 (33, 49, 65, 81), got {frames}")
-    return {
+        raise ValueError(f"frames must be 4n+1 with a minimum of 5, got {frames}")
+    cfg = {
         "prompt": env_str("SEYED_PROMPT", DEFAULT_PROMPT),
         "seed": int(env_str("SEYED_SEED", "42")),
         "frames": frames,
@@ -320,7 +436,9 @@ def settings_from_env() -> dict:
         "fps": fps,
         "decoder": decoder,
         "audio": audio_enabled(),
+        "seconds_note": seconds_note,
     }
+    return enforce_duration_bounds(cfg)
 
 
 def _merge_generation_args(cfg: dict, args) -> dict:
@@ -331,10 +449,11 @@ def _merge_generation_args(cfg: dict, args) -> dict:
             cfg[key] = value
     seconds = getattr(args, "seconds", None)
     if seconds is not None:
-        clamped, _ = clamp_seconds(seconds)
+        clamped, seconds_note = clamp_seconds(seconds)
         cfg["frames"] = seconds_to_frames(clamped, cfg["fps"])
+        cfg["seconds_note"] = seconds_note
     cfg["seconds"] = round((cfg["frames"] - 1) / cfg["fps"], 2)
-    return cfg
+    return enforce_duration_bounds(cfg)
 
 
 def build_command(sd_cli: Path, paths: dict[str, Path], cfg: dict, avi: Path) -> list[str]:
@@ -427,22 +546,31 @@ def ensure_audio_ready() -> None:
     log("audio model ready")
 
 
-def synthesize_audio(prompt: str, seconds: float, output_wav: Path, seed: int | None = None) -> dict:
-    """Generate a soundtrack WAV for the clip (MusicGen). Raises on failure."""
+def synthesize_audio(
+    prompt: str, seconds: float, output_wav: Path, seed: int | None = None,
+    timeout: float | None = 1200,
+) -> dict:
+    """Generate a soundtrack WAV for the clip (MusicGen). Raises on failure.
+
+    ``timeout`` is configurable because a multi-minute soundtrack can need more
+    (or less) time than the default.  A timeout is still an audio
+    failure; the caller can retain the video chunks and retry later.
+    """
     if not _audio_python().exists() or not _audio_model_cached(audio_model_name()):
         ensure_audio_ready()
     out = Path(output_wav)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.unlink(missing_ok=True)
-    # A little extra so the ffmpeg fade-out lands inside the audio.
-    gen_seconds = min(max(float(seconds) + 0.5, 1.0), 16.0)
+    # A little extra so the ffmpeg fade-out lands inside the audio.  Do not
+    # cap this at 16 seconds: long-video requests need a matching soundtrack.
+    gen_seconds = max(float(seconds) + 0.5, 1.0)
     started = time.time()
     res = _run_audio(
         [
             "generate", "--model", audio_model_name(), "--prompt", audio_prompt(prompt),
             "--seconds", f"{gen_seconds:.2f}", "--output", str(out), "--seed", str(seed or 0),
         ],
-        timeout=1200,
+        timeout=timeout,
     )
     if res.returncode != 0 or not out.exists():
         detail = (res.stderr or res.stdout or "").strip()[-600:]
@@ -451,8 +579,34 @@ def synthesize_audio(prompt: str, seconds: float, output_wav: Path, seed: int | 
     return {"path": str(out), "seconds": round(time.time() - started, 1), "bytes": out.stat().st_size}
 
 
-def run_generation(*, output_mp4: Path, timeout: float | None = None, **cfg) -> dict:
-    """Generate one clip. Returns a result dict with ok=True/False.
+def _write_silent_wav(output_wav: Path, seconds: float, sample_rate: int = 44100) -> None:
+    """Write a PCM silence track when a requested soundtrack is unavailable."""
+    output_wav = Path(output_wav)
+    output_wav.parent.mkdir(parents=True, exist_ok=True)
+    total_frames = max(1, int(round(float(seconds) * sample_rate)))
+    with wave.open(str(output_wav), "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(sample_rate)
+        remaining = total_frames
+        while remaining:
+            count = min(remaining, sample_rate)
+            handle.writeframes(b"\x00\x00" * count)
+            remaining -= count
+
+
+def _silent_audio_result(output_wav: Path, seconds: float) -> dict:
+    _write_silent_wav(output_wav, seconds)
+    return {
+        "path": str(output_wav),
+        "seconds": 0.0,
+        "bytes": Path(output_wav).stat().st_size,
+        "silent": True,
+    }
+
+
+def _run_single_generation(*, output_mp4: Path, timeout: float | None = None, **cfg) -> dict:
+    """Generate one Wan-sized clip. Returns a result dict with ok=True/False.
 
     Raises GenerationTimeout when the wall-clock timeout expires.
     """
@@ -521,6 +675,12 @@ def run_generation(*, output_mp4: Path, timeout: float | None = None, **cfg) -> 
         result["log_tail"] = "\n".join(log_text.splitlines()[-30:])
         return result
 
+    # The long-video driver keeps the raw AVI so it can join all chunks and do
+    # only one final H.264 encode instead of encoding every chunk twice.
+    if cfg.get("_keep_avi"):
+        result.update({"ok": True, "avi_path": str(avi)})
+        return result
+
     wav = output_mp4.with_suffix(".wav")
     if cfg.get("audio"):
         try:
@@ -543,7 +703,8 @@ def run_generation(*, output_mp4: Path, timeout: float | None = None, **cfg) -> 
         ]
     encode_cmd += [
         "-c:v", "libx264", "-preset", "medium", "-crf", "18",
-        "-pix_fmt", "yuv420p", "-shortest", "-movflags", "+faststart", str(output_mp4),
+        "-pix_fmt", "yuv420p", "-frames:v", str(cfg["frames"]),
+        "-shortest", "-movflags", "+faststart", str(output_mp4),
     ]
     encode = subprocess.run(encode_cmd, capture_output=True, text=True)
     if encode.returncode != 0 or not output_mp4.exists():
@@ -557,6 +718,232 @@ def run_generation(*, output_mp4: Path, timeout: float | None = None, **cfg) -> 
         "mp4_bytes": output_mp4.stat().st_size,
     })
     return result
+
+
+def _encode_chunked_video(
+    part_paths: list[Path], output_mp4: Path, wav: Path, cfg: dict,
+    result: dict, output_frames: int, timeout: float | None = None,
+) -> subprocess.CompletedProcess:
+    """Join generated video chunks and optionally mux one full-length soundtrack."""
+    encode_cmd = ["ffmpeg", "-y", "-loglevel", "error"]
+    for part in part_paths:
+        encode_cmd += ["-i", str(part)]
+
+    filters: list[str] = []
+    if len(part_paths) == 1:
+        video_map = "0:v"
+    else:
+        for index in range(len(part_paths)):
+            filters.append(f"[{index}:v]setpts=PTS-STARTPTS[v{index}]")
+        inputs = "".join(f"[v{index}]" for index in range(len(part_paths)))
+        filters.append(
+            f"{inputs}concat=n={len(part_paths)}:v=1:a=0,"
+            f"trim=end_frame={output_frames},setpts=PTS-STARTPTS[v]"
+        )
+        video_map = "[v]"
+
+    has_audio = bool(result.get("audio") and wav.exists())
+    if has_audio:
+        audio_index = len(part_paths)
+        encode_cmd += ["-i", str(wav)]
+        duration = cfg["frames"] / cfg["fps"]
+        fade_start = max(0.0, duration - 0.5)
+        filters.append(
+            f"[{audio_index}:a]afade=t=out:st={fade_start:.2f}:d=0.5,apad[a]"
+        )
+    if filters:
+        encode_cmd += ["-filter_complex", ";".join(filters)]
+    encode_cmd += ["-map", video_map]
+    if has_audio:
+        encode_cmd += [
+            "-map", "[a]", "-c:a", "aac", "-b:a", "128k", "-ar", "44100",
+        ]
+    encode_cmd += [
+        "-c:v", "libx264", "-preset", "medium", "-crf", "18",
+        "-pix_fmt", "yuv420p", "-frames:v", str(output_frames),
+        "-shortest", "-movflags", "+faststart", str(output_mp4),
+    ]
+    if timeout is None:
+        return subprocess.run(encode_cmd, capture_output=True, text=True)
+    return subprocess.run(encode_cmd, capture_output=True, text=True, timeout=timeout)
+
+
+def _encode_resumable_video(
+    part_paths: list[Path], output_mp4: Path, cfg: dict, output_frames: int,
+    audio_path: Path | None = None, timeout: float | None = None,
+) -> subprocess.CompletedProcess:
+    """Join video-only chunks and mux one optional full-length soundtrack.
+
+    Persisting video without audio keeps each expensive Wan chunk independent
+    of MusicGen.  The soundtrack is generated once after all chunks are ready,
+    just as it is for the non-resumable long-video path.
+    """
+    wav = Path(audio_path) if audio_path is not None else output_mp4.with_suffix(".no-audio.wav")
+    audio = {"path": str(wav)} if audio_path is not None and wav.exists() else None
+    kwargs = {"timeout": timeout} if timeout is not None else {}
+    return _encode_chunked_video(
+        part_paths, output_mp4, wav, cfg, {"audio": audio}, output_frames, **kwargs
+    )
+
+
+def _write_chunked_log(path: Path, result: dict) -> None:
+    """Keep a useful log beside a stitched output, including failed chunks."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", encoding="utf-8", errors="replace") as handle:
+        handle.write(
+            f"long video: {result.get('frames')} frames, "
+            f"chunks: {[chunk.get('frames') for chunk in result.get('chunks', [])]}\n"
+        )
+        for chunk in result.get("chunks", []):
+            handle.write(
+                f"\nchunk {chunk.get('index')}: seed={chunk.get('seed')} "
+                f"frames={chunk.get('frames')} wall={chunk.get('wall_seconds')}s\n"
+            )
+            handle.write(f"log: {chunk.get('log_path')}\n")
+        if result.get("log_tail"):
+            handle.write("\n" + result["log_tail"] + "\n")
+
+
+def run_chunked_generation(*, output_mp4: Path, timeout: float | None = None, **cfg) -> dict:
+    """Generate a long video as safe Wan chunks and join them with ffmpeg.
+
+    Each chunk stays at or below 81 frames, avoiding the repeated/glitchy output
+    that can happen when a T2V Wan model is asked for a very long single window.
+    The chunks are independent generations, so this is a multi-shot stitch rather
+    than a guarantee of one continuous camera move.
+    """
+    output_mp4 = Path(output_mp4)
+    frames = int(cfg["frames"])
+    chunks, trim_frames = split_video_frames(frames)
+    output_mp4.parent.mkdir(parents=True, exist_ok=True)
+    output_mp4.unlink(missing_ok=True)
+    part_paths = [
+        output_mp4.with_name(f"{output_mp4.stem}.part-{index + 1}.avi")
+        for index in range(len(chunks))
+    ]
+    for part in part_paths:
+        part.unlink(missing_ok=True)
+
+    result = {
+        "ok": False,
+        "timed_out": False,
+        "returncode": None,
+        "wall_seconds": None,
+        "timings": {},
+        "seed": cfg.get("seed"),
+        "frames": frames,
+        "steps": cfg.get("steps"),
+        "width": cfg.get("width"),
+        "height": cfg.get("height"),
+        "fps": cfg.get("fps"),
+        "decoder": cfg.get("decoder"),
+        "audio": None,
+        "audio_error": None,
+        "log_path": str(output_mp4.with_suffix(".log")),
+        "mp4_path": None,
+        "mp4_bytes": None,
+        "command": [],
+        "chunks": [],
+        "trim_frames": trim_frames,
+    }
+    started = time.monotonic()
+    deadline = started + timeout if timeout is not None else None
+    base_seed = int(cfg.get("seed") or 0)
+    log(
+        f"long video: {frames} frames -> {len(chunks)} Wan chunk(s) "
+        f"{chunks}, trim {trim_frames} frame(s)"
+    )
+
+    for index, (chunk_frames, part) in enumerate(zip(chunks, part_paths)):
+        remaining = deadline - time.monotonic() if deadline is not None else None
+        if remaining is not None and remaining <= 0:
+            result["timed_out"] = True
+            _write_chunked_log(Path(result["log_path"]), result)
+            raise GenerationTimeout(f"generation exceeded {timeout:.0f}s")
+        chunk_cfg = dict(cfg)
+        chunk_cfg.update({
+            "frames": chunk_frames,
+            "seconds": round(chunk_frames / cfg["fps"], 2),
+            "seed": base_seed + index,
+            "audio": False,
+            "_keep_avi": True,
+        })
+        log(
+            f"long video chunk {index + 1}/{len(chunks)}: "
+            f"{chunk_frames} frames, seed {chunk_cfg['seed']}"
+        )
+        try:
+            chunk_result = _run_single_generation(
+                output_mp4=part, timeout=remaining, **chunk_cfg
+            )
+        except GenerationTimeout:
+            result["timed_out"] = True
+            result["wall_seconds"] = round(time.monotonic() - started, 1)
+            _write_chunked_log(Path(result["log_path"]), result)
+            raise
+        chunk_info = {
+            "index": index + 1,
+            "frames": chunk_frames,
+            "seed": chunk_cfg["seed"],
+            "wall_seconds": chunk_result.get("wall_seconds"),
+            "timings": chunk_result.get("timings") or {},
+            "log_path": chunk_result.get("log_path"),
+        }
+        result["chunks"].append(chunk_info)
+        result["command"].append(chunk_result.get("command"))
+        for name, seconds in (chunk_result.get("timings") or {}).items():
+            result["timings"][name] = result["timings"].get(name, 0.0) + seconds
+        result["wall_seconds"] = round(time.monotonic() - started, 1)
+        if not chunk_result.get("ok"):
+            result["returncode"] = chunk_result.get("returncode")
+            result["log_tail"] = chunk_result.get("log_tail") or (
+                f"chunk {index + 1} failed with code {chunk_result.get('returncode')}"
+            )
+            result["failed_chunk"] = index + 1
+            _write_chunked_log(Path(result["log_path"]), result)
+            return result
+
+    wav = output_mp4.with_suffix(".wav")
+    if cfg.get("audio"):
+        audio_timeout = 1200.0
+        if deadline is not None:
+            audio_timeout = max(1.0, deadline - time.monotonic())
+        try:
+            audio_kwargs = {"seed": cfg.get("seed")}
+            if deadline is not None:
+                audio_kwargs["timeout"] = audio_timeout
+            result["audio"] = synthesize_audio(
+                cfg["prompt"], frames / cfg["fps"], wav, **audio_kwargs
+            )
+        except Exception as exc:  # noqa: BLE001 - a silent clip is better than no clip
+            result["audio_error"] = f"{type(exc).__name__}: {exc}"
+            log(f"audio failed, encoding a silent stitched clip: {exc!r}")
+
+    encode = _encode_chunked_video(part_paths, output_mp4, wav, cfg, result, frames)
+    if encode.returncode != 0 or not output_mp4.exists():
+        result["returncode"] = encode.returncode
+        result["log_tail"] = (encode.stderr or "")[-2000:]
+        _write_chunked_log(Path(result["log_path"]), result)
+        return result
+
+    for part in part_paths:
+        part.unlink(missing_ok=True)
+    wav.unlink(missing_ok=True)
+    result.update({
+        "ok": True,
+        "returncode": 0,
+        "mp4_path": str(output_mp4),
+        "mp4_bytes": output_mp4.stat().st_size,
+    })
+    _write_chunked_log(Path(result["log_path"]), result)
+    return result
+
+
+def run_generation(*, output_mp4: Path, timeout: float | None = None, **cfg) -> dict:
+    """Generate one video, stitching long requests when chunking is enabled."""
+    if int(cfg.get("frames", 0)) > WAN_MAX_FRAMES and long_video_chunks_enabled():
+        return run_chunked_generation(output_mp4=output_mp4, timeout=timeout, **cfg)
+    return _run_single_generation(output_mp4=output_mp4, timeout=timeout, **cfg)
 
 
 # --------------------------------------------------------------------------- #
@@ -610,6 +997,11 @@ def bench_markdown(info: dict, cfg: dict, result: dict, prep_seconds: float, tot
         f"| Settings | {cfg['width']}x{cfg['height']}, {cfg['frames']} frames @ {cfg['fps']} fps ({cfg.get('seconds', '?')} s), {cfg['steps']} steps, cfg 1, euler/simple, flow-shift 7, decoder `{cfg['decoder']}`, audio `{'on' if cfg.get('audio') else 'off'}`, seed `{cfg['seed']}` |",
         f"| Total wall (sd.cpp + ffmpeg) | {_fmt_seconds(result.get('wall_seconds'))} |",
     ]
+    if result.get("chunks"):
+        lines.append(
+            f"| Long-video chunks | {', '.join(str(chunk['frames']) for chunk in result['chunks'])} "
+            f"(trim {result.get('trim_frames', 0)} frame(s)) |"
+        )
     timings = result.get("timings") or {}
     for name, seconds in timings.items():
         lines.append(f"| sd.cpp: {name} | {_fmt_seconds(seconds)} |")
@@ -829,18 +1221,57 @@ def ensure_release() -> dict:
     )
 
 
-def upload_release_asset(release: dict, name: str, path: Path) -> str:
+def list_release_assets(release_id: int) -> list[dict]:
+    """List all release assets, including long-video chunk sets."""
+    assets: list[dict] = []
+    page = 1
+    while True:
+        batch = _gh_json(
+            "GET", f"/repos/{REPO}/releases/{release_id}/assets?per_page=100&page={page}"
+        )
+        if not batch:
+            break
+        assets.extend(batch)
+        if len(batch) < 100:
+            break
+        page += 1
+    return assets
+
+
+def download_release_asset(asset: dict, destination: Path) -> Path:
+    """Download a release asset through the authenticated GitHub API."""
+    url = asset.get("url") or asset.get("browser_download_url")
+    if not url:
+        raise RuntimeError("release asset has no download URL")
+    _, payload = _gh(
+        "GET", url, accept="application/octet-stream", pass_statuses=(200,), timeout=300
+    )
+    if not payload:
+        raise RuntimeError(f"empty release asset: {asset.get('name', url)}")
+    destination = Path(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    part = destination.with_name(destination.name + ".part")
+    part.write_bytes(payload)
+    part.replace(destination)
+    return destination
+
+
+def upload_release_asset(release: dict, name: str, path: Path, *, replace: bool = True) -> str:
     release_id = release["id"]
-    assets = _gh_json("GET", f"/repos/{REPO}/releases/{release_id}/assets?per_page=100")
+    # Resumable chunks and a newly generated soundtrack have deterministic new
+    # names; skipping the list avoids quadratic API usage for long chunk sets.
+    assets = list_release_assets(release_id) if replace else []
     for asset in assets:
         if asset.get("name") == name:
             _gh("DELETE", f"/repos/{REPO}/releases/assets/{asset['id']}", pass_statuses=(204, 404))
     query = urllib.parse.urlencode({"name": name})
+    path = Path(path)
+    content_type = "audio/wav" if path.suffix.lower() == ".wav" else "video/mp4"
     _, payload = _gh(
         "POST",
         f"{UPLOADS_BASE}/repos/{REPO}/releases/{release_id}/assets?{query}",
-        raw=Path(path).read_bytes(),
-        content_type="video/mp4",
+        raw=path.read_bytes(),
+        content_type=content_type,
         pass_statuses=(200, 201),
         timeout=300,
     )
@@ -874,10 +1305,17 @@ def _section(sections: dict[str, str], *names: str) -> str:
 
 
 def _parse_seconds(text: str) -> float | None:
-    match = re.search(r"\d+(?:\.\d+)?", normalize_digits(text or ""))
-    if not match:
-        return None
-    value = float(match.group(0))
+    normalized = normalize_digits(text or "")
+    minutes = re.search(
+        r"(\d+(?:\.\d+)?)\s*(?:min|mins|minute|minutes|دقیقه)", normalized, re.I
+    )
+    if minutes:
+        value = float(minutes.group(1)) * 60.0
+    else:
+        match = re.search(r"\d+(?:\.\d+)?", normalized)
+        if not match:
+            return None
+        value = float(match.group(0))
     return value if value > 0 else None
 
 
@@ -909,6 +1347,55 @@ def parse_issue(issue: dict) -> tuple[str, int, float | None]:
     return prompt, seed, seconds
 
 
+def config_for_issue(issue: dict, base_cfg: dict | None = None) -> tuple[dict, str, int]:
+    """Build generation settings from an issue without mutating the base config."""
+    cfg = dict(base_cfg) if base_cfg is not None else settings_from_env()
+    prompt, seed, seconds = parse_issue(issue)
+    cfg["prompt"] = prompt
+    cfg["seed"] = seed
+    cfg["seconds_note"] = None
+    if seconds is not None:
+        value, cfg["seconds_note"] = clamp_seconds(seconds)
+        cfg["frames"] = seconds_to_frames(value, cfg["fps"])
+    cfg["seconds"] = round((cfg["frames"] - 1) / cfg["fps"], 2)
+    return enforce_duration_bounds(cfg), prompt, seed
+
+
+def long_fingerprint(cfg: dict) -> str:
+    """Identify the image render so edited requests cannot reuse old chunks.
+
+    Audio is intentionally excluded: image chunks are video-only and a soundtrack
+    can be added or retried without regenerating them.
+    """
+    payload = {
+        key: cfg.get(key)
+        for key in (
+            "prompt", "seed", "frames", "fps", "width", "height", "steps",
+            "decoder",
+        )
+    }
+    payload["resumable_version"] = RESUMABLE_VERSION
+    payload["wan_max_frames"] = WAN_MAX_FRAMES
+    payload["extra_args"] = env_str("SEYED_EXTRA_ARGS", "")
+    payload["sdcpp_tag"] = env_str("SEYED_SDCPP_TAG", "")
+    payload["model_urls"] = {key: MODELS[key]["url"] for key in MODELS}
+    encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()[:16]
+
+
+def long_chunk_name(number: int, fingerprint: str, index: int) -> str:
+    return f"issue-{number}-{fingerprint}-chunk-{index + 1:04d}.mp4"
+
+
+def long_audio_asset_name(number: int, fingerprint: str, *, silent: bool = False) -> str:
+    """Name of the optional full-length soundtrack persisted with a long render."""
+    audio_key = hashlib.sha256(
+        f"{audio_model_name()}|{audio_prompt('')}".encode("utf-8")
+    ).hexdigest()[:8]
+    kind = "silent-" if silent else ""
+    return f"issue-{number}-{fingerprint}-soundtrack-{kind}{audio_key}.wav"
+
+
 def _prompt_block(prompt: str) -> str:
     return f"<details><summary>پرامپت</summary>\n\n{prompt}\n\n</details>"
 
@@ -916,8 +1403,12 @@ def _prompt_block(prompt: str) -> str:
 def _audio_line(cfg: dict, result: dict | None = None) -> str:
     if not cfg.get("audio"):
         return "بی‌صدا"
+    if result is not None and result.get("audio_silent"):
+        return "ندارد (ساخت صدا خطا داد؛ سکوت اضافه شد)"
     if result is not None and result.get("audio"):
-        return f"دارد (MusicGen، {result['audio'].get('seconds', 0):.0f} ثانیه)"
+        audio_seconds = result["audio"].get("seconds", 0)
+        detail = f"، {audio_seconds:.0f} ثانیه" if audio_seconds else ""
+        return f"دارد (MusicGen{detail})"
     if result is not None and result.get("audio_error"):
         return "ندارد (ساخت صدا خطا داد)"
     return "دارد (MusicGen)"
@@ -939,11 +1430,30 @@ def start_comment(prompt: str, cfg: dict) -> str:
     return "\n".join(lines)
 
 
+def long_progress_comment(
+    prompt: str, cfg: dict, completed: int, total: int, note: str | None = None
+) -> str:
+    lines = [
+        "🎬 **ویدیوی چنددقیقه‌ای در حال ساخت**",
+        "",
+        f"- پیشرفت: {completed}/{total} قطعه",
+        f"- تنظیمات: {_settings_line(cfg)}",
+    ]
+    if note:
+        lines.append(f"- {note}")
+    lines += [
+        "- هر قطعه در release ذخیره می‌شود و جاب بعدی از همانجا ادامه می‌دهد.",
+        "", _prompt_block(prompt),
+    ]
+    return "\n".join(lines)
+
+
 def success_comment(prompt: str, cfg: dict, result: dict, url: str) -> str:
     timings = result.get("timings") or {}
     sampling = next((v for k, v in timings.items() if "sampling" in k.lower()), None)
     decode = next((v for k, v in timings.items() if "decode" in k.lower()), None)
-    parts = [f"کل: {result['wall_seconds']:.0f} ثانیه"]
+    time_label = "مونتاژ نهایی" if result.get("resumable") else "کل"
+    parts = [f"{time_label}: {result['wall_seconds']:.0f} ثانیه"]
     if sampling is not None:
         parts.append(f"نمونه‌سازی: {sampling:.0f}s")
     if decode is not None:
@@ -983,17 +1493,21 @@ def failure_comment(prompt: str, cfg: dict, detail: str) -> str:
 # --------------------------------------------------------------------------- #
 
 TG_MARKER_RE = re.compile(r"<!--\s*tg:(-?\d+):(\d+)\s*-->")
-# Duration suffix at the end of a Telegram message: "5s", "5 seconds", "5 ثانیه".
+# Duration suffixes at the end of a Telegram message. Minutes are converted to seconds.
 TG_SECONDS_RE = re.compile(
     r"(?:^|\s)(\d+(?:\.\d+)?)\s*(?:s|sec|secs|second|seconds|ثانیه)\s*[.!]?\s*$", re.I
+)
+TG_MINUTES_RE = re.compile(
+    r"(?:^|\s)(\d+(?:\.\d+)?)\s*(?:m|min|mins|minute|minutes|دقیقه)\s*[.!]?\s*$", re.I
 )
 
 WELCOME_TEXT = (
     "سلام! 👋\n"
     "پرامپت ویدیو را به‌صورت یک پیام متنی بفرست (انگلیسی بهترین نتیجه را می‌دهد).\n"
-    "ویدیو با صدا (موسیقی و افکت متناسب با صحنه) ساخته می‌شود و همین‌جا برایت فرستاده می‌شود.\n"
-    "مدت ویدیو پیش‌فرض ۳ ثانیه است. برای مدت دیگر، آخر پیام بنویس «5s» یا «5 ثانیه» (۱ تا ۵ ثانیه).\n"
-    "ساخت هر ویدیو ممکن است از چند دقیقه تا چند ساعت طول بکشد؛ درخواست‌ها به ترتیب در صف می‌مانند.\n"
+    "ویدیوی طولانی با صدا (موسیقی و افکت متناسب با صحنه) ساخته می‌شود و همین‌جا برایت فرستاده می‌شود؛ اگر صدا خطا بدهد، بدون صدا تحویل می‌شود.\n"
+    "مدت پیش‌فرض {default_seconds} ثانیه و کمینه {min_seconds} ثانیه است. برای مدت دیگر، آخر پیام بنویس «600s» یا «10 minutes» ({min_seconds} تا {max_seconds} ثانیه).\n"
+    "ویدیوهای چنددقیقه‌ای قطعه‌قطعه در چند جاب ساخته و ذخیره می‌شوند تا از دست نروند.\n"
+    "ساخت هر ویدیو ممکن است از چند دقیقه تا چند روز طول بکشد؛ درخواست‌ها به ترتیب در صف می‌مانند.\n"
     "chat id: {chat_id}"
 )
 
@@ -1099,9 +1613,15 @@ def telegram_send_video(chat_id: int | str, mp4_path: Path, caption: str,
         except Exception as exc:  # noqa: BLE001 - fall back to uploading the file
             log(f"telegram sendVideo by URL failed ({exc}); uploading the file instead")
     if size and size <= 50 * 1024 * 1024:
-        _telegram_upload_video(chat_id, mp4_path, caption, reply_to=reply_to)
-        return
-    telegram_send_message(chat_id, caption + ("\n" + url if url else ""), reply_to=reply_to)
+        try:
+            _telegram_upload_video(chat_id, mp4_path, caption, reply_to=reply_to)
+            return
+        except Exception as exc:  # noqa: BLE001 - a large render can exceed Telegram's upload window
+            log(f"telegram video upload failed ({exc!r}); sending the release link instead")
+    text = caption
+    if url and url not in text:
+        text += "\n" + url
+    telegram_send_message(chat_id, text, reply_to=reply_to)
 
 
 def telegram_caption(cfg: dict, url: str | None = None) -> str:
@@ -1179,16 +1699,30 @@ def poll_telegram(wait: float = 0) -> int:
         if text.startswith("/"):
             head = text.split()[0].split("@")[0].lower()
             if head in ("/start", "/help"):
-                quiet_call(telegram_send_message, chat_id, WELCOME_TEXT.format(chat_id=chat_id), reply_to=message_id)
+                quiet_call(
+                    telegram_send_message, chat_id,
+                    WELCOME_TEXT.format(
+                        chat_id=chat_id,
+                        default_seconds=f"{default_seconds():g}",
+                        min_seconds=f"{min_seconds():g}",
+                        max_seconds=f"{max_seconds():g}",
+                    ),
+                    reply_to=message_id,
+                )
             elif head == "/id":
                 quiet_call(telegram_send_message, chat_id, f"chat id: {chat_id}", reply_to=message_id)
             continue
         seconds: float | None = None
         seconds_note: str | None = None
-        match = TG_SECONDS_RE.search(text)
+        match = TG_MINUTES_RE.search(text)
         if match:
-            seconds, seconds_note = clamp_seconds(float(match.group(1)))
+            seconds, seconds_note = clamp_seconds(float(match.group(1)) * 60.0)
             text = text[:match.start()].strip(" ,،.-")
+        else:
+            match = TG_SECONDS_RE.search(text)
+            if match:
+                seconds, seconds_note = clamp_seconds(float(match.group(1)))
+                text = text[:match.start()].strip(" ,،.-")
         if len(text) < 3:
             quiet_call(telegram_send_message, chat_id,
                        "پرامپت خیلی کوتاه است. پرامپت ویدیو را کامل‌تر بنویس.", reply_to=message_id)
@@ -1268,19 +1802,312 @@ def next_issue() -> dict | None:
     return None
 
 
-def process_issue(issue: dict, deadline: float) -> bool:
-    """Process one issue. Returns True if it hit the job time budget (stop the loop)."""
+def _resumable_fail(
+    number: int, comment_id: int | None, prompt: str, cfg: dict, origin, detail: str
+) -> None:
+    body = failure_comment(prompt, cfg, detail)
+    if comment_id is None:
+        quiet_call(post_comment, number, body)
+    else:
+        quiet_call(edit_comment, comment_id, body)
+    quiet_call(add_labels, number, ["failed"])
+    quiet_call(remove_label, number, "processing")
+    quiet_call(remove_label, number, "video")
+    telegram_notify_failure(origin, number)
+
+
+def _finalize_resumable(
+    issue: dict, cfg: dict, prompt: str, seed: int, origin, comment_id: int,
+    release: dict, asset_by_name: dict[str, dict], chunks: list[int], fingerprint: str,
+    deadline: float,
+) -> bool:
+    """Download persisted chunks, finish audio, and publish the final MP4.
+
+    Returning ``True`` means that the issue should remain queued for another
+    worker run.  Completed chunk and soundtrack assets are deliberately kept.
+    """
     number = int(issue["number"])
-    cfg = settings_from_env()
-    prompt, seed, seconds = parse_issue(issue)
-    cfg["prompt"] = prompt
-    cfg["seed"] = seed
-    cfg["seconds_note"] = None
-    if seconds is not None:
-        value, cfg["seconds_note"] = clamp_seconds(seconds)
-        cfg["frames"] = seconds_to_frames(value, cfg["fps"])
-    cfg["seconds"] = round((cfg["frames"] - 1) / cfg["fps"], 2)
+    part_dir = OUT_DIR / f"long-{number}-{fingerprint}"
+    part_dir.mkdir(parents=True, exist_ok=True)
+
+    def defer(note: str, *, handoff: bool = True) -> bool:
+        quiet_call(
+            edit_comment, comment_id,
+            long_progress_comment(prompt, cfg, len(chunks), len(chunks), note=note),
+        )
+        if handoff:
+            quiet_call(remove_label, number, "processing")
+        # With handoff=False the processing label stays on the issue, so the
+        # current worker can move on to other requests; the next run resets it.
+        return handoff
+
+    if deadline - time.time() < 60:
+        return defer("زمان کافی برای مونتاژ نهایی نیست؛ در جاب بعدی ادامه می‌دهیم.", handoff=False)
+
+    part_paths: list[Path] = []
+    try:
+        for index in range(len(chunks)):
+            if deadline - time.time() < 60:
+                return defer("زمان کافی برای دانلود قطعات نیست؛ در جاب بعدی ادامه می‌دهیم.", handoff=False)
+            name = long_chunk_name(number, fingerprint, index)
+            asset = asset_by_name.get(name)
+            if asset is None:
+                raise RuntimeError(f"missing chunk asset: {name}")
+            destination = part_dir / f"chunk-{index + 1:04d}.mp4"
+            download_release_asset(asset, destination)
+            part_paths.append(destination)
+    except Exception as exc:  # noqa: BLE001 - a later run can retry the download
+        return defer(f"دانلود قطعات ناموفق بود ({exc}); در جاب بعدی دوباره تلاش می‌شود.")
+
+    output_mp4 = OUT_DIR / f"issue-{number}-seed-{seed}.mp4"
+    output_mp4.parent.mkdir(parents=True, exist_ok=True)
+    output_mp4.unlink(missing_ok=True)
+    result = {
+        "ok": False,
+        "wall_seconds": 0.0,
+        "timings": {},
+        "audio": None,
+        "audio_error": None,
+        "mp4_bytes": None,
+        "resumable": True,
+        "frames": int(cfg["frames"]),
+        "chunks": [{"index": i + 1, "frames": frame_count}
+                   for i, frame_count in enumerate(chunks)],
+    }
+    started = time.monotonic()
+    audio_path: Path | None = None
+
+    if cfg.get("audio"):
+        audio_name = long_audio_asset_name(number, fingerprint)
+        silent_name = long_audio_asset_name(number, fingerprint, silent=True)
+        audio_asset = asset_by_name.get(audio_name)
+        silent_asset = asset_by_name.get(silent_name)
+        wav = part_dir / "soundtrack.wav"
+        if audio_asset is not None or silent_asset is not None:
+            # A saved silent asset is a deliberate fallback, not a reason to
+            # start another expensive MusicGen job on the next worker run.
+            asset = audio_asset if audio_asset is not None else silent_asset
+            try:
+                download_release_asset(asset, wav)
+                audio_path = wav
+                result["audio"] = {
+                    "path": str(wav), "seconds": 0.0, "bytes": wav.stat().st_size,
+                }
+                if audio_asset is None:
+                    result["audio_silent"] = True
+                    result["audio_error"] = "audio unavailable; saved silent fallback"
+            except Exception as exc:  # noqa: BLE001 - retry the asset download next run
+                return defer(f"دانلود صدا ناموفق بود ({exc}); در جاب بعدی دوباره تلاش می‌شود.")
+        else:
+            # Leave time for the final encode and upload.  If this run cannot
+            # finish MusicGen, the video chunks remain safely in the release.
+            reserve = 480.0
+            remaining = deadline - time.time()
+            if remaining < reserve + 60:
+                return defer("زمان کافی برای ساخت صدای کامل نیست؛ قطعات تصویر محفوظ‌اند.", handoff=False)
+            try:
+                audio_result = synthesize_audio(
+                    prompt, int(cfg["frames"]) / cfg["fps"], wav, seed=seed,
+                    timeout=max(1.0, remaining - reserve),
+                )
+            except Exception as exc:  # noqa: BLE001 - deliver a silent video if audio is unavailable
+                # MusicGen can exceed the job budget for a multi-minute clip.
+                # Persist silence as well, so a later run finalizes instead of
+                # retrying the same impossible soundtrack forever.
+                result["audio_error"] = f"{type(exc).__name__}: {exc}"
+                result["audio_silent"] = True
+                log(f"long-video audio failed, using silence: {exc!r}")
+                result["audio"] = _silent_audio_result(
+                    wav, int(cfg["frames"]) / cfg["fps"]
+                )
+                audio_path = wav
+                try:
+                    upload_release_asset(release, silent_name, wav, replace=False)
+                except Exception as upload_exc:  # noqa: BLE001 - retry persistence next run
+                    return defer(f"ذخیره جایگزین سکوت ناموفق بود ({upload_exc}); در جاب بعدی دوباره تلاش می‌شود.")
+            else:
+                try:
+                    upload_release_asset(release, audio_name, wav, replace=False)
+                except Exception as exc:  # noqa: BLE001 - retry audio persistence next run
+                    return defer(f"ذخیره صدای کامل ناموفق بود ({exc}); در جاب بعدی دوباره تلاش می‌شود.")
+                audio_path = wav
+                result["audio"] = audio_result
+
+    encode_timeout = deadline - time.time() - 60
+    if encode_timeout <= 0:
+        return defer("زمان کافی برای انکود نهایی نیست؛ در جاب بعدی ادامه می‌دهیم.", handoff=False)
+    try:
+        encode = _encode_resumable_video(
+            part_paths, output_mp4, cfg, int(cfg["frames"]),
+            audio_path=audio_path, timeout=encode_timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return defer("انکود نهایی بیشتر از مهلت این جاب طول کشید؛ در جاب بعدی دوباره تلاش می‌شود.")
+    if encode.returncode != 0 or not output_mp4.exists():
+        raise RuntimeError((encode.stderr or "ffmpeg could not join the chunks")[-2000:])
+    result.update({
+        "ok": True,
+        "wall_seconds": round(time.monotonic() - started, 1),
+        "mp4_path": str(output_mp4),
+        "mp4_bytes": output_mp4.stat().st_size,
+    })
+
+    try:
+        asset_url = upload_release_asset(release, output_mp4.name, output_mp4)
+    except Exception as exc:  # noqa: BLE001 - keep the completed chunks for retry
+        return defer(f"آپلود فایل نهایی ناموفق بود ({exc}); در جاب بعدی دوباره تلاش می‌شود.")
+
+    quiet_call(edit_comment, comment_id, success_comment(prompt, cfg, result, asset_url))
+    quiet_call(add_labels, number, ["done"])
+    quiet_call(remove_label, number, "processing")
+    quiet_call(close_issue, number)
+    log(f"issue #{number}: multi-minute video done -> {asset_url}")
+    telegram_notify_success(origin, number, cfg, result, output_mp4, asset_url)
+    for part in part_paths:
+        part.unlink(missing_ok=True)
+    if audio_path is not None:
+        audio_path.unlink(missing_ok=True)
+    shutil.rmtree(part_dir, ignore_errors=True)
+    return False
+
+
+def process_resumable_issue(
+    issue: dict, cfg: dict, prompt: str, seed: int, origin, deadline: float
+) -> bool:
+    """Generate and persist Wan-safe chunks for a multi-minute request.
+
+    A worker run can complete as many chunks as its remaining budget allows.
+    Each uploaded chunk is immediately durable, so a timeout or a new Actions
+    run resumes at the first missing chunk instead of starting over.
+    """
+    number = int(issue["number"])
+    comment_id: int | None = None
+    try:
+        add_labels(number, ["processing"])
+        chunks, _ = split_video_frames(int(cfg["frames"]))
+        fingerprint = long_fingerprint(cfg)
+        release = ensure_release()
+        assets = list_release_assets(release["id"])
+        asset_by_name = {asset.get("name"): asset for asset in assets}
+        completed = {
+            index for index in range(len(chunks))
+            if long_chunk_name(number, fingerprint, index) in asset_by_name
+        }
+        comment_id = post_comment(
+            number, long_progress_comment(prompt, cfg, len(completed), len(chunks))
+        )
+
+        while True:
+            if len(completed) == len(chunks):
+                return _finalize_resumable(
+                    issue, cfg, prompt, seed, origin, comment_id, release,
+                    asset_by_name, chunks, fingerprint, deadline,
+                )
+
+            remaining = deadline - time.time()
+            # Keep time for final encoding/upload.  Audio is generated once at
+            # the end, not once per image chunk.
+            reserve = 180.0 + (audio_minutes() * 60.0 if cfg.get("audio") else 0.0)
+            if remaining < reserve + 60.0:
+                quiet_call(
+                    edit_comment, comment_id,
+                    long_progress_comment(
+                        prompt, cfg, len(completed), len(chunks),
+                        note="زمان کافی برای قطعه بعدی نیست؛ در جاب بعدی ادامه می‌دهیم.",
+                    ),
+                )
+                # Keep the processing label so this run can skip ahead to
+                # other issues; the next worker run clears stale labels.
+                return False
+
+            index = next(i for i in range(len(chunks)) if i not in completed)
+            chunk_frames = chunks[index]
+            chunk_cfg = dict(cfg)
+            chunk_cfg.update({
+                "frames": chunk_frames,
+                "seconds": round(chunk_frames / cfg["fps"], 2),
+                "seed": seed + index,
+                # The full-length soundtrack is made only after every chunk is
+                # available; this avoids one MusicGen job per image chunk.
+                "audio": False,
+            })
+            chunk_cfg.pop("_keep_avi", None)
+            timeout = remaining - reserve
+            chunk_path = OUT_DIR / long_chunk_name(number, fingerprint, index)
+            chunk_path.parent.mkdir(parents=True, exist_ok=True)
+            log(
+                f"issue #{number}: resumable chunk {index + 1}/{len(chunks)} "
+                f"({chunk_frames} frames), fingerprint {fingerprint}"
+            )
+            try:
+                result = _run_single_generation(
+                    output_mp4=chunk_path, timeout=timeout, **chunk_cfg
+                )
+            except GenerationTimeout as exc:
+                quiet_call(
+                    edit_comment, comment_id,
+                    long_progress_comment(
+                        prompt, cfg, len(completed), len(chunks),
+                        note=f"مهلت قطعه تمام شد ({exc}); قطعات قبلی محفوظ‌اند و تلاش بعدی از همین قطعه است.",
+                    ),
+                )
+                quiet_call(remove_label, number, "processing")
+                return True
+            if not result.get("ok"):
+                raise RuntimeError(result.get("log_tail") or "chunk generation failed")
+
+            asset_name = long_chunk_name(number, fingerprint, index)
+            try:
+                asset_url = upload_release_asset(release, asset_name, chunk_path, replace=False)
+            except Exception as exc:  # noqa: BLE001 - the generated chunk can be retried
+                quiet_call(
+                    edit_comment, comment_id,
+                    long_progress_comment(
+                        prompt, cfg, len(completed), len(chunks),
+                        note=f"آپلود قطعه ناموفق بود ({exc}); در جاب بعدی دوباره تلاش می‌شود.",
+                    ),
+                )
+                quiet_call(remove_label, number, "processing")
+                return True
+            chunk_path.unlink(missing_ok=True)
+            asset_by_name[asset_name] = {
+                "name": asset_name, "browser_download_url": asset_url,
+            }
+            completed.add(index)
+            quiet_call(
+                edit_comment, comment_id,
+                long_progress_comment(
+                    prompt, cfg, len(completed), len(chunks),
+                    note=f"قطعه {index + 1} ذخیره شد؛ ادامه یا مونتاژ نهایی در همین جاب/جاب بعدی انجام می‌شود.",
+                ),
+            )
+    except Exception as exc:  # noqa: BLE001 - report failures while preserving completed chunks
+        if comment_id is None:
+            comment_id = quiet_call(post_comment, number, start_comment(prompt, cfg))
+        _resumable_fail(
+            number, comment_id, prompt, cfg, origin,
+            f"{type(exc).__name__}: {exc}",
+        )
+        return False
+
+
+def process_issue(issue: dict, deadline: float) -> bool:
+    """Process one issue. Returns True when the worker should hand off to the next run."""
+    number = int(issue["number"])
+    try:
+        cfg, prompt, seed = config_for_issue(issue)
+    except (TypeError, ValueError) as exc:
+        quiet_call(
+            post_comment, number,
+            f"❌ **درخواست نامعتبر:** {exc}\n\nپرامپت و مدت را بررسی کنید.",
+        )
+        quiet_call(add_labels, number, ["failed"])
+        quiet_call(remove_label, number, "processing")
+        quiet_call(remove_label, number, "video")
+        return False
     origin = telegram_origin(issue)
+    if should_resume_long(cfg):
+        return process_resumable_issue(issue, cfg, prompt, seed, origin, deadline)
 
     add_labels(number, ["processing"])
     comment_id = post_comment(number, start_comment(prompt, cfg))
@@ -1346,7 +2173,7 @@ def cmd_worker(args) -> int:
         raise SystemExit("GITHUB_REPOSITORY is not set")
     if not TOKEN:
         raise SystemExit("GITHUB_TOKEN is not set")
-    budget_min = float(env_str("SEYED_WORK_BUDGET_MINUTES", "330"))
+    budget_min = float(env_str("SEYED_WORK_BUDGET_MINUTES", "340"))
     est_min = float(env_str("SEYED_ESTIMATED_CLIP_MINUTES", "95"))
     poll_s = float(env_str("SEYED_POLL_SECONDS", "60"))
     deadline = time.time() + budget_min * 60
@@ -1394,14 +2221,19 @@ def cmd_worker(args) -> int:
             if issue is None:
                 wake.wait(min(poll_s, max(1.0, remaining)))
                 continue
-        need_frames = base_cfg["frames"]
         try:
-            _, _, want_seconds = parse_issue(issue)
+            issue_cfg, _, _ = config_for_issue(issue, base_cfg)
+            if should_resume_long(issue_cfg):
+                # Resumable requests make their own budget-aware decision and
+                # keep a processing label while deferring, so they cannot block
+                # other requests or prevent a nearly finished video finalizing.
+                needed = 0.0
+            else:
+                needed = estimate_clip_minutes(
+                    int(issue_cfg["frames"]), est_min, base_cfg["audio"]
+                )
         except ValueError:
-            want_seconds = None
-        if want_seconds is not None:
-            need_frames = seconds_to_frames(clamp_seconds(want_seconds)[0], base_cfg["fps"])
-        needed = estimate_clip_minutes(need_frames, est_min, base_cfg["audio"])
+            needed = estimate_clip_minutes(int(base_cfg["frames"]), est_min, base_cfg["audio"])
         if remaining < needed * 60 + 180:
             log(
                 f"not enough time for another clip ({remaining / 60:.0f} min left, "
@@ -1480,9 +2312,9 @@ def cmd_backoff(args) -> int:
 def _add_generation_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--prompt", default=None)
     parser.add_argument("--seed", type=int, default=None)
-    parser.add_argument("--frames", type=int, default=None, help="4n+1: 33, 49, 65, 81")
+    parser.add_argument("--frames", type=int, default=None, help="4n+1 frames; values are clamped to the configured duration range")
     parser.add_argument("--seconds", type=float, default=None,
-                        help="clip length in seconds (1-5); overrides --frames")
+                        help=f"video length in seconds (minimum {min_seconds():g}, maximum {max_seconds():g}); overrides --frames")
     parser.add_argument("--steps", type=int, default=None)
     parser.add_argument("--width", type=int, default=None)
     parser.add_argument("--height", type=int, default=None)
@@ -1500,12 +2332,12 @@ def main(argv=None) -> int:
 
     sub.add_parser("audio-setup", help="install the MusicGen venv and download the audio model")
 
-    gen = sub.add_parser("generate", help="generate one clip")
+    gen = sub.add_parser("generate", help="generate one long video")
     _add_generation_args(gen)
     gen.add_argument("--output", default=None)
     gen.add_argument("--timeout", type=float, default=None)
 
-    bench = sub.add_parser("bench", help="measure one real clip on this runner")
+    bench = sub.add_parser("bench", help="measure one real benchmark clip on this runner")
     _add_generation_args(bench)
 
     worker = sub.add_parser("worker", help="run the 24/7 issue-queue worker")
