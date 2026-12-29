@@ -9,6 +9,15 @@ on:
       - .github/workflows/video-worker.yml
       - scripts/seyedvid.py
   workflow_dispatch:
+    inputs:
+      seconds:
+        description: "Default clip length in seconds for this run (1-5; empty = per-request/default 3)"
+        required: false
+        type: string
+      max_seconds:
+        description: "Longest clip a request may ask for in this run (1-10; empty = 5)"
+        required: false
+        type: string
   schedule:
     # Backup trigger every 6 hours. The worker also queues its own next run.
     - cron: "17 */6 * * *"
@@ -30,7 +39,7 @@ env:
   SEYED_FPS: "16"
   SEYED_DECODER: "tae"
   # A request can ask for 1 to 5 seconds; longer clips take too long on CPU.
-  SEYED_MAX_SECONDS: "5"
+  SEYED_MAX_SECONDS: ${{ github.event.inputs.max_seconds || '5' }}
   # Soundtrack with MusicGen-small (CPU, about 10 min per clip). 0 = silent videos.
   SEYED_AUDIO: "1"
   SEYED_AUDIO_MINUTES: "10"
@@ -44,6 +53,8 @@ env:
   SEYED_BACKOFF_MAX_SECONDS: "7200"
   SEYED_WORKFLOW_FILE: video-worker.yml
   CHAIN_BRANCH: ${{ github.event.repository.default_branch || github.ref_name }}
+  # Default clip length for this run when an issue has no Seconds field.
+  SEYED_SECONDS: ${{ github.event.inputs.seconds }}
 
 jobs:
   worker:

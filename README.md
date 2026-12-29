@@ -153,7 +153,8 @@ Notes:
 | Variable | Default | Meaning |
 |---|---|---|
 | `SEYED_FRAMES` | `49` | Default frames, `4n+1` (3 s); overridden by a request's seconds |
-| `SEYED_MAX_SECONDS` | `5` | Longest clip a request can ask for |
+| `SEYED_SECONDS` | empty | Default clip length in seconds for this run (overrides `SEYED_FRAMES` when set); a request's Seconds still wins |
+| `SEYED_MAX_SECONDS` | `5` | Longest clip a request can ask for (also settable per run via the `max_seconds` workflow input) |
 | `SEYED_AUDIO` | `1` (worker) / `0` (local) | `1` adds a MusicGen soundtrack, `0` = silent |
 | `SEYED_AUDIO_MODEL` | `facebook/musicgen-small` | Audio model |
 | `SEYED_AUDIO_MINUTES` | `10` | Time reserved for audio per clip |
