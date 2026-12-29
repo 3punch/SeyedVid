@@ -23,19 +23,21 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  SEYED_FRAMES: "49"
+  # Long-only worker: every request defaults to and is raised to ten minutes.
+  SEYED_SECONDS: "600"
+  SEYED_MIN_SECONDS: "600"
   SEYED_STEPS: "4"
   SEYED_WIDTH: "832"
   SEYED_HEIGHT: "480"
   SEYED_FPS: "16"
   SEYED_DECODER: "tae"
-  # Requests can ask for 1 to 600 seconds (up to ten minutes). Multi-minute
-  # requests are persisted as Wan-safe chunks and resumed across worker runs.
+  # Requests can ask for 600 seconds up to SEYED_MAX_SECONDS. Shorter requests
+  # are raised to ten minutes; long chunks are resumed across worker runs.
   SEYED_MAX_SECONDS: "600"
   SEYED_CHUNK_LONG: "1"
   SEYED_RESUMABLE_LONG: "1"
-  # Soundtrack with MusicGen-small (CPU, about 10 min per short clip; long clips
-  # generate one full-length soundtrack after their image chunks are ready). 0 = silent.
+  # Soundtrack with MusicGen-small (CPU). Long clips generate one full-length
+  # soundtrack after their image chunks are ready. 0 = silent.
   SEYED_AUDIO: "1"
   SEYED_AUDIO_MINUTES: "10"
   # Worker stops taking new prompts after this many minutes. The remaining 20
